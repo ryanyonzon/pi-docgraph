@@ -1,6 +1,6 @@
 {
   "name": "@ryanyonzon/pi-docgraph",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "AI-native documentation graph extension for Pi coding agent — selective retrieval, ticket-driven workflows, code-as-the-source-of-truth",
   "keywords": [
     "pi-package",
