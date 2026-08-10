@@ -29,7 +29,7 @@ AI-native documentation graph extension for the [Pi coding agent](https://pi.dev
 ### As a Pi Extension
 
 ```bash
-pi install @ryanyonzon/pi-docgraph
+pi install npm:@ryanyonzon/pi-docgraph
 ```
 
 After installation, restart your Pi session. The extension will detect whether the documentation graph has been initialized and inform the AI agent accordingly.
