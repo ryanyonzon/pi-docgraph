@@ -1,0 +1,43 @@
+{
+  "name": "@ryanyonzon/pi-docgraph",
+  "version": "0.1.0",
+  "description": "AI-native documentation graph extension for Pi coding agent — selective retrieval, ticket-driven workflows, code-as-the-source-of-truth",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "documentation",
+    "docgraph"
+  ],
+  "homepage": "https://github.com/ryanyonzon/pi-docgraph#readme",
+  "bugs": {
+    "url": "https://github.com/ryanyonzon/pi-docgraph/issues"
+  },
+  "author": "Ryan Yonzon",
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "video": "",
+    "image": ""
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.11",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "dev": "tsc --watch --noEmit",
+    "check": "tsc --noEmit",
+    "test": "tsx --test \"test/**/*.test.ts\"",
+    "test:types": "tsc -p tsconfig.test.json"
+  }
+}
