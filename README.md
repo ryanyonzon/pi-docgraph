@@ -6,9 +6,40 @@
 >
 > **Source of Truth:** Codebase (implementation is authoritative)
 >
-> **Last Updated:** 2026-08-03
+> **Last Updated:** 2026-08-10
 
-AI-native documentation graph extension for the [Pi coding agent](https://pi.dev/). Treats documentation as a navigable graph — optimized for selective retrieval, ticket-driven workflows, and the principle that **code is always the source of truth**.
+## What is pi-docgraph?
+
+**pi-docgraph** is an [AI-native documentation graph](docs/PHILOSOPHY.md) extension for the [Pi coding agent](https://pi.dev/). It turns a project's documentation into a small, interconnected graph that AI agents can navigate efficiently instead of reading everything.
+
+Most repositories keep documentation in a few large files. When an AI agent works on a task, it must load the whole docs folder to find what it needs — which burns tokens, slows down responses, and makes docs harder to maintain. pi-docgraph solves this by structuring documentation so an agent can determine relevance instantly and read only the 1–2 documents it actually needs.
+
+The project is grounded in one core principle: **code is always the source of truth**. Documentation explains, summarizes, and navigates the implementation — it never overrides it.
+
+## Who is it for?
+
+- **Developers** using the [Pi coding agent](https://pi.dev/) who want their AI assistant to work faster and more accurately by keeping documentation well-organized and up to date.
+- **Teams** who want a lightweight, code-adjacent documentation workflow with clear ticket tracking, without adopting a heavyweight documentation platform.
+
+## How it helps
+
+- **Saves AI context and tokens** — Agents read only relevant documents, not the entire docs folder, so responses are faster and cheaper.
+- **Keeps docs in sync with code** — The `docgraph_init` tool scaffolds a standard doc set, and `docgraph_sync` validates cross-references and refreshes timestamps after changes.
+- **Tracks work as tickets** — A Kanban-style board under `docs/tickets/` organizes implementation tickets by status and priority, so the agent knows what to work on next.
+- **Gives agents context automatically** — On session start, the extension tells the AI whether the graph is initialized and how to use it.
+
+### Practical use cases
+
+- **Onboard a new (or existing) project** — Run `docgraph_init` to scaffold a consistent documentation structure, then let the agent maintain it.
+- **Plan and execute work** — Create tickets with priorities and acceptance criteria (`docgraph_ticket_create`), track them on the board (`/docgraph:tickets`), and update their status as work proceeds.
+- **Keep docs trustworthy** — After refactors, run `docgraph_sync` to catch broken links and keep the docs aligned with the implementation.
+
+## What makes it different
+
+- **Graph, not monolith** — Every document has one clear responsibility and links to related docs rather than duplicating content.
+- **Metadata-first navigation** — Each document begins with a compact metadata block (purpose, audience, dependencies), so agents judge relevance before reading the body.
+- **Built for AI and humans** — `README.md` serves human onboarding while `AGENTS.md` acts as a router for AI agents, with the conventions written out in [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md).
+- **Codeless to run** — It's a Pi extension, so setup is a single install command; no separate server or database is required.
 
 ## Features
 
@@ -136,7 +167,9 @@ pi-docgraph/
 │       └── index.ts      # Event handlers (context injection)
 ├── test/
 │   ├── utils.test.ts     # Link-path, metadata, backlog, ticket, validation tests
-│   └── scaffold.test.ts  # Cross-reference checks across all scaffolding templates
+│   ├── helpers.ts        # Shared mock Pi and temp-repo test helpers
+│   └── <...>.test.ts     # Additional per-module test files
+│                        # (tools, commands, events, lifecycle, etc.)
 ├── package.json
 ├── tsconfig.json
 ├── tsconfig.test.json
