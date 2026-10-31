@@ -6,7 +6,7 @@
 >
 > **Source of Truth:** Codebase (implementation is authoritative)
 >
-> **Last Updated:** 2026-08-10
+> **Last Updated:** 2026-10-31
 
 ## What is pi-docgraph?
 
@@ -119,7 +119,7 @@ These are slash commands available inside Pi:
 |---------|-------------|
 | `/docgraph:init` | Check if the documentation graph is initialized |
 | `/docgraph:sync` | Prompt the agent to validate and update docs |
-| `/docgraph:tickets` | Display the Kanban ticket board |
+| `/docgraph:tickets` | Display the ticket board — `[DONE]`, then `[BACKLOG]`, then `[REVIEW]`; empty sections are omitted |
 | `/docgraph:graph` | Display the documentation graph structure |
 
 ## AI Tools

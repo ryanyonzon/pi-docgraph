@@ -24,26 +24,38 @@ export function registerDocgraphTicketsCommand(pi: ExtensionAPI): void {
         return;
       }
 
-      // Group by status
-      const groups = new Map<string, typeof tickets>();
-      for (const t of tickets) {
-        const existing = groups.get(t.status);
-        if (existing) existing.push(t);
-        else groups.set(t.status, [t]);
-      }
+      // Board sections have a fixed order: DONE first, BACKLOG second, and
+      // REVIEW last. REVIEW is only rendered while work awaits human review,
+      // so outstanding reviews stay visible as a reminder and are never merged
+      // into DONE or BACKLOG.
+      const done = tickets.filter((t) => t.status === "done");
+      const review = tickets.filter((t) => t.status === "review");
+      // Everything else (backlog, ready, in-progress, blocked) is still pending,
+      // so it belongs under BACKLOG. Keep the finer-grained status visible on
+      // the line rather than losing it.
+      const backlogOrder = ["backlog", "ready", "in-progress", "blocked"];
+      const backlog = tickets
+        .filter((t) => t.status !== "done" && t.status !== "review")
+        .sort(
+          (a, b) => backlogOrder.indexOf(a.status) - backlogOrder.indexOf(b.status),
+        );
 
-      const order = ["backlog", "ready", "in-progress", "review", "done", "blocked"];
       const lines: string[] = [];
       lines.push(`--- Ticket Board (${tickets.length} total) ---`);
 
-      for (const status of order) {
-        const items = groups.get(status);
-        if (!items || items.length === 0) continue;
-        lines.push(`\n[${status.toUpperCase()}]`);
+      // Empty sections are omitted entirely — no headers and no placeholders.
+      const renderSection = (name: string, items: typeof tickets) => {
+        if (items.length === 0) return;
+        lines.push(`\n[${name}]`);
         for (const t of items) {
-          lines.push(`  T-${t.id} ${t.priority} ${t.title}`);
+          const status = t.status === "backlog" ? "" : ` (${t.status})`;
+          lines.push(`  T-${t.id} ${t.priority} ${t.title}${status}`);
         }
-      }
+      };
+
+      renderSection("DONE", done);
+      renderSection("BACKLOG", backlog);
+      renderSection("REVIEW", review);
 
       ctx.ui.notify(lines.join("\n"), "info");
     },
