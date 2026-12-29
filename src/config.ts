@@ -1,8 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
-
+import { existsSync } from "node:fs";
 import type { DocgraphConfig } from "./types.js";
 import { CONFIG_VERSION } from "./types.js";
-import { resolveRepoPath, writeGenerated } from "./security.js";
+import { resolveRepoPath, safeReadFile, writeGenerated } from "./security.js";
 
 export const CONFIG_PATH = ".docgraph/config.json";
 export const INDEX_PATH = ".docgraph/index.json";
@@ -26,9 +25,9 @@ function positiveInt(value: unknown, fallback: number): number {
 
 export function loadConfig(root: string): DocgraphConfig {
   try {
-    const full = resolveRepoPath(root, CONFIG_PATH);
-    if (!existsSync(full)) return { ...DEFAULT_CONFIG, context: { ...DEFAULT_CONFIG.context }, exclude: [] };
-    const parsed = JSON.parse(readFileSync(full, "utf-8")) as Partial<DocgraphConfig>;
+    const raw = safeReadFile(root, CONFIG_PATH);
+    if (raw === null) return { ...DEFAULT_CONFIG, context: { ...DEFAULT_CONFIG.context }, exclude: [] };
+    const parsed = JSON.parse(raw) as Partial<DocgraphConfig>;
     const defaultBudget = positiveInt(
       parsed.context?.defaultBudget,
       DEFAULT_CONFIG.context.defaultBudget,

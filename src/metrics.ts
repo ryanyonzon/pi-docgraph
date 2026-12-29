@@ -1,7 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-
 import { METRICS_PATH } from "./config.js";
-import { resolveRepoPath, writeGenerated } from "./security.js";
+import { safeReadFile, writeGenerated } from "./security.js";
 import { estimateTokens, TOKEN_ESTIMATOR } from "./tokens.js";
 import { METRICS_VERSION } from "./types.js";
 
@@ -54,9 +52,9 @@ const EMPTY_TOTALS = {
 
 export function loadMetrics(root: string): MetricsData {
   try {
-    const full = resolveRepoPath(root, METRICS_PATH);
-    if (!existsSync(full)) throw new Error("missing");
-    const parsed = JSON.parse(readFileSync(full, "utf-8")) as MetricsData;
+    const raw = safeReadFile(root, METRICS_PATH);
+    if (raw === null) throw new Error("missing");
+    const parsed = JSON.parse(raw) as MetricsData;
     if (parsed.version !== METRICS_VERSION || !parsed.totals) throw new Error("bad version");
     return {
       version: METRICS_VERSION,

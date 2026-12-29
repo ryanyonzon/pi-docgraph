@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { initService } from "../src/init.ts";
@@ -269,6 +269,183 @@ Metadata lives in \`.docgraph/index.json\` and build output in \`dist/cli.js\`.
     assert.equal(
       syncService(cwd).manifest.documents["docs/META.md"]!.verification.state,
       "verified",
+    );
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("symlinked directory references are unfingerprintable and never verified", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "symlink-fixture" }),
+      "src/index.ts": "export const app = 1;\n",
+      "packages/authentication/auth.service.ts": "export class AuthService {}\n",
+      "notes/guide.txt": "plain guide v1\n",
+      "docs/AUTH.md": `# Auth\n\n${metadataSources("vendor/authentication/")}\n`,
+      "docs/NOTES.md": `# Notes\n\n${metadataSources("linked-notes/")}\n`,
+    });
+    mkdirSync(join(cwd, "vendor"), { recursive: true });
+    symlinkSync("../packages/authentication", join(cwd, "vendor", "authentication"), "dir");
+    symlinkSync("notes", join(cwd, "linked-notes"), "dir");
+    initService(cwd);
+
+    const cases = [
+      ["docs/AUTH.md", "vendor/authentication"],
+      ["docs/NOTES.md", "linked-notes"],
+    ] as const;
+    for (const [docPath, ref] of cases) {
+      let doc = loadManifest(cwd)!.documents[docPath]!;
+      assert.equal(doc.structural.valid, false, docPath);
+      assert.ok(doc.refs.some((r) => r.path === ref), docPath);
+      assert.equal(doc.sources.length, 0, `${docPath} must not expand symlinked directory`);
+      assert.equal(doc.sourceFingerprints[ref], undefined);
+      assert.ok(
+        doc.structural.issues.some(
+          (i) =>
+            i.kind === "unfingerprintable-source" &&
+            i.target === ref &&
+            /symlink/i.test(i.message),
+        ),
+        docPath,
+      );
+      assert.equal(doc.verification.state, "invalid");
+
+      const reviewed = reviewService(cwd, [docPath]);
+      assert.equal(reviewed.reviewed[0]!.state, "invalid");
+      doc = loadManifest(cwd)!.documents[docPath]!;
+      assert.notEqual(doc.verification.state, "verified");
+
+      const snapshot = syncService(cwd);
+      const attention = snapshot.report.needsAttention.find((d) => d.path === docPath);
+      assert.ok(attention, docPath);
+      assert.ok(attention!.issues.some((issue) => issue.includes(ref)));
+      assert.ok(attention!.reasons.some((reason) => reason.includes(ref)));
+    }
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("valid file symlinks are fingerprinted and target changes require review", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "src/index.ts": "export const app = 1;\n",
+      "scripts/runtime.ts": "export const runtime = 'v1';\n",
+      "config/runtime.json": "{\"timeout\":1000}\n",
+      "notes/plain.txt": "plain v1\n",
+      "docs/keep.md": "# Keep\n",
+      "docs/LINKS.md": `# Links\n\n${metadataSources(
+        "docs/ts-link.ts, docs/config-link.json, docs/text-link.txt",
+      )}\n`,
+    });
+    symlinkSync("../scripts/runtime.ts", join(cwd, "docs", "ts-link.ts"));
+    symlinkSync("../config/runtime.json", join(cwd, "docs", "config-link.json"));
+    symlinkSync("../notes/plain.txt", join(cwd, "docs", "text-link.txt"));
+    initService(cwd);
+
+    let doc = loadManifest(cwd)!.documents["docs/LINKS.md"]!;
+    assert.equal(doc.structural.valid, true);
+    for (const path of ["docs/ts-link.ts", "docs/config-link.json", "docs/text-link.txt"]) {
+      assert.ok(doc.sources.includes(path), path);
+      assert.match(doc.sourceFingerprints[path] ?? "", /^[a-f0-9]{64}$/, path);
+    }
+    assert.equal(reviewService(cwd, ["docs/LINKS.md"]).reviewed[0]!.state, "verified");
+
+    writeFileSync(join(cwd, "config/runtime.json"), "{\"timeout\":2000}\n");
+    let snapshot = syncService(cwd);
+    doc = snapshot.manifest.documents["docs/LINKS.md"]!;
+    assert.equal(doc.verification.state, "needs-review");
+    assert.ok(
+      snapshot.report.needsAttention
+        .find((d) => d.path === "docs/LINKS.md")!
+        .reasons.some((reason) => reason.includes("docs/config-link.json changed")),
+    );
+
+    reviewService(cwd, ["docs/LINKS.md"]);
+    writeFileSync(join(cwd, "notes/plain.txt"), "plain v2\n");
+    snapshot = syncService(cwd);
+    doc = snapshot.manifest.documents["docs/LINKS.md"]!;
+    assert.equal(doc.verification.state, "needs-review");
+    assert.ok(
+      snapshot.report.needsAttention
+        .find((d) => d.path === "docs/LINKS.md")!
+        .reasons.some((reason) => reason.includes("docs/text-link.txt changed")),
+    );
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("secret aliases are unfingerprintable and never leak into manifests", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "src/index.ts": "export const app = 1;\n",
+      ".env": "TOP_SECRET=env-secret-value\n",
+      ".env.local": "LOCAL_SECRET=local-secret-value\n",
+      ".aws/credentials": "aws_secret_access_key=aws-secret-value\n",
+      "keys/private.pem": "-----BEGIN PRIVATE KEY-----\nprivate-key-value\n",
+      "secrets/token.txt": "secret-dir-value\n",
+      "docs/keep.md": "# Keep\n",
+      "docs/LEAK.md": `# Secrets\n\n${metadataSources(
+        "docs/env-alias.txt, docs/local-alias.txt, docs/aws-alias.txt, docs/key-alias.txt, docs/secret-dir-alias.txt, docs/aws-dir",
+      )}\n`,
+    });
+    symlinkSync("../.env", join(cwd, "docs", "env-alias.txt"));
+    symlinkSync("../.env.local", join(cwd, "docs", "local-alias.txt"));
+    symlinkSync("../.aws/credentials", join(cwd, "docs", "aws-alias.txt"));
+    symlinkSync("../keys/private.pem", join(cwd, "docs", "key-alias.txt"));
+    symlinkSync("../secrets/token.txt", join(cwd, "docs", "secret-dir-alias.txt"));
+    symlinkSync("../.aws", join(cwd, "docs", "aws-dir"), "dir");
+    initService(cwd);
+
+    const aliases = [
+      "docs/env-alias.txt",
+      "docs/local-alias.txt",
+      "docs/aws-alias.txt",
+      "docs/key-alias.txt",
+      "docs/secret-dir-alias.txt",
+      "docs/aws-dir",
+    ];
+    let doc = loadManifest(cwd)!.documents["docs/LEAK.md"]!;
+    assert.equal(doc.structural.valid, false);
+    assert.equal(doc.verification.state, "invalid");
+    for (const alias of aliases) {
+      assert.equal(doc.sources.includes(alias), false, alias);
+      assert.equal(doc.sourceFingerprints[alias], undefined, alias);
+      assert.ok(
+        doc.structural.issues.some(
+          (issue) =>
+            issue.kind === "unfingerprintable-source" &&
+            issue.target === alias &&
+            /security/i.test(issue.message),
+        ),
+        alias,
+      );
+    }
+
+    const secretValues = [
+      "env-secret-value",
+      "local-secret-value",
+      "aws-secret-value",
+      "private-key-value",
+      "secret-dir-value",
+    ];
+    const manifestRaw = readRepoFile(cwd, ".docgraph/manifest.json")!;
+    for (const secretValue of secretValues) {
+      assert.equal(manifestRaw.includes(secretValue), false, secretValue);
+    }
+
+    const reviewed = reviewService(cwd, ["docs/LEAK.md"]);
+    assert.equal(reviewed.reviewed[0]!.state, "invalid");
+    doc = loadManifest(cwd)!.documents["docs/LEAK.md"]!;
+    assert.notEqual(doc.verification.state, "verified");
+    assert.equal(
+      readRepoFile(cwd, ".docgraph/manifest.json")!.includes("env-secret-value"),
+      false,
     );
   } finally {
     cleanupTemp(cwd);

@@ -5,12 +5,14 @@ import { join } from "node:path";
 
 import {
   isSecretPath,
+  resolveAccessibleRepoPath,
   resolveRepoPath,
   safeReadFile,
   safeWriteFile,
   writeGenerated,
   writeNewDoc,
 } from "../src/security.ts";
+import { fingerprintSourceFile } from "../src/documents.ts";
 import { buildIndex } from "../src/indexer.ts";
 import {
   makeTempRepo,
@@ -89,7 +91,15 @@ test("secret paths are detected and excluded from indexing", () => {
   assert.equal(isSecretPath("keys/server.key"), true);
   assert.equal(isSecretPath("config/credentials.json"), true);
   assert.equal(isSecretPath(".aws/credentials"), true);
+  assert.equal(isSecretPath(".aws/config"), true);
+  assert.equal(isSecretPath("secrets/token.txt"), true);
+  assert.equal(isSecretPath("config/secrets/values.json"), true);
+  assert.equal(isSecretPath("private-key.pem"), true);
+  assert.equal(isSecretPath("id_ed25519"), true);
   assert.equal(isSecretPath("src/auth/auth.service.ts"), false);
+  assert.equal(isSecretPath("src/token.ts"), false);
+  assert.equal(isSecretPath("src/key-manager.ts"), false);
+  assert.equal(isSecretPath("src/secret-service.ts"), false);
 
   const cwd = makeTempRepo();
   try {
@@ -182,6 +192,134 @@ test("writeGenerated rejects a .docgraph directory symlink escape", () => {
     symlinkSync(outside, join(cwd, ".docgraph"));
     assert.equal(writeGenerated(cwd, ".docgraph/index.json", "{}"), false);
     assert.equal(existsSync(join(outside, "index.json")), false);
+  } finally {
+    cleanupTemp(cwd);
+    cleanupTemp(outside);
+  }
+});
+
+test("secret aliases are blocked at read and fingerprint boundaries", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      ".env": "TOP_SECRET=env-value\n",
+      ".env.local": "LOCAL_SECRET=local-value\n",
+      ".aws/credentials": "aws_secret_access_key=aws-value\n",
+      ".aws/config": "region=us-east-1\n",
+      "keys/private.pem": "-----BEGIN PRIVATE KEY-----\nkey-value\n",
+      "secrets/token.txt": "secret-dir-value\n",
+      "config/runtime.json": "{\"timeout\":1000}\n",
+      "scripts/real.ts": "export const real = 1;\n",
+      "assets/logo.png": "not-really-binary-but-binary-extension\n",
+      "docs/keep.md": "# Keep\n",
+    });
+    symlinkSync("../.env", join(cwd, "docs", "runtime-config.txt"));
+    symlinkSync("../.env.local", join(cwd, "docs", "local-config.txt"));
+    symlinkSync("../.aws/credentials", join(cwd, "docs", "aws-creds.txt"));
+    symlinkSync("../.aws/config", join(cwd, "docs", "aws-config.txt"));
+    symlinkSync("../keys/private.pem", join(cwd, "docs", "key-alias.txt"));
+    symlinkSync("../secrets/token.txt", join(cwd, "docs", "secret-dir-alias.txt"));
+    symlinkSync("../.aws", join(cwd, "docs", "aws-dir"));
+    symlinkSync("../config/runtime.json", join(cwd, "docs", "runtime-link.json"));
+    symlinkSync("../scripts/real.ts", join(cwd, "docs", "real-link.ts"));
+    symlinkSync("../assets/logo.png", join(cwd, "docs", "binary-alias.txt"));
+
+    const blocked = [
+      "docs/runtime-config.txt",
+      "docs/local-config.txt",
+      "docs/aws-creds.txt",
+      "docs/aws-config.txt",
+      "docs/key-alias.txt",
+      "docs/secret-dir-alias.txt",
+      "docs/aws-dir",
+    ];
+    for (const alias of blocked) {
+      assert.equal(safeReadFile(cwd, alias), null, alias);
+      const resolved = resolveAccessibleRepoPath(cwd, alias, { requireFile: false });
+      assert.equal(resolved.ok, false, alias);
+      if (!resolved.ok) {
+        assert.ok(
+          resolved.reason === "secret" || resolved.reason === "directory-symlink",
+          `${alias}: ${resolved.reason}`,
+        );
+      }
+      if (alias !== "docs/aws-dir") {
+        const fp = fingerprintSourceFile(cwd, alias);
+        assert.equal(fp.ok, false, alias);
+        if (!fp.ok) {
+          assert.match(fp.message ?? "", /security/i, alias);
+          assert.doesNotMatch(fp.message ?? "", /env-value|local-value|aws-value|key-value|secret-dir-value/);
+        }
+      }
+    }
+
+    // Ordinary non-secret symlinks remain supported.
+    assert.equal(safeReadFile(cwd, "docs/runtime-link.json"), "{\"timeout\":1000}\n");
+    assert.equal(safeReadFile(cwd, "docs/real-link.ts"), "export const real = 1;\n");
+    assert.equal(fingerprintSourceFile(cwd, "docs/runtime-link.json").ok, true);
+    assert.equal(fingerprintSourceFile(cwd, "docs/real-link.ts").ok, true);
+
+    // Binary restrictions apply to the canonical target too.
+    assert.equal(safeReadFile(cwd, "docs/binary-alias.txt"), null);
+    const binary = fingerprintSourceFile(cwd, "docs/binary-alias.txt");
+    assert.equal(binary.ok, false);
+    if (!binary.ok) assert.match(binary.message ?? "", /binary/i);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("nested symlink chains, dangling links, escapes and canonical normalization are contained", () => {
+  const cwd = makeTempRepo();
+  const outside = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      ".env": "TOP_SECRET=chain-value\n",
+      "config/runtime.json": "{\"ok\":true}\n",
+      "docs/keep.md": "# Keep\n",
+    });
+    writeFileSync(join(outside, "secret.txt"), "outside-secret\n");
+
+    symlinkSync("../.env", join(cwd, "docs", "secret-step1.txt"));
+    symlinkSync("secret-step1.txt", join(cwd, "docs", "secret-chain.txt"));
+    symlinkSync("../config/../.env", join(cwd, "docs", "normalized-alias.txt"));
+    symlinkSync("../config/runtime.json", join(cwd, "docs", "valid-step1.json"));
+    symlinkSync("valid-step1.json", join(cwd, "docs", "valid-chain.json"));
+    symlinkSync("missing-target.txt", join(cwd, "docs", "dangling.txt"));
+    symlinkSync(join(outside, "secret.txt"), join(cwd, "docs", "outside-link.txt"));
+    symlinkSync("../config", join(cwd, "docs", "config-dir-link"), "dir");
+    symlinkSync("config-dir-link", join(cwd, "docs", "config-dir-chain"), "dir");
+
+    assert.equal(safeReadFile(cwd, "docs/secret-chain.txt"), null);
+    assert.equal(safeReadFile(cwd, "docs/normalized-alias.txt"), null);
+    assert.equal(fingerprintSourceFile(cwd, "docs/secret-chain.txt").ok, false);
+    assert.equal(fingerprintSourceFile(cwd, "docs/normalized-alias.txt").ok, false);
+
+    assert.equal(safeReadFile(cwd, "docs/valid-chain.json"), "{\"ok\":true}\n");
+    const valid = resolveAccessibleRepoPath(cwd, "docs/valid-chain.json", { requireFile: true });
+    assert.equal(valid.ok, true);
+    if (valid.ok) {
+      assert.equal(valid.path.canonicalPath, "config/runtime.json");
+      assert.equal(valid.path.isSymlink, true);
+    }
+
+    assert.equal(safeReadFile(cwd, "docs/dangling.txt"), null);
+    const dangling = resolveAccessibleRepoPath(cwd, "docs/dangling.txt", { requireFile: false });
+    assert.equal(dangling.ok, false);
+    if (!dangling.ok) assert.equal(dangling.reason, "dangling-symlink");
+
+    assert.equal(safeReadFile(cwd, "docs/outside-link.txt"), null);
+    const outsideResult = resolveAccessibleRepoPath(cwd, "docs/outside-link.txt", { requireFile: false });
+    assert.equal(outsideResult.ok, false);
+    if (!outsideResult.ok) assert.equal(outsideResult.reason, "outside-repository");
+
+    assert.equal(safeReadFile(cwd, "docs/config-dir-link/runtime.json"), null);
+    assert.equal(safeReadFile(cwd, "docs/config-dir-chain/runtime.json"), null);
+    const dirLink = resolveAccessibleRepoPath(cwd, "docs/config-dir-link/runtime.json", {
+      requireFile: true,
+    });
+    assert.equal(dirLink.ok, false);
+    if (!dirLink.ok) assert.equal(dirLink.reason, "directory-symlink");
   } finally {
     cleanupTemp(cwd);
     cleanupTemp(outside);

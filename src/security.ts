@@ -5,10 +5,11 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, posix, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 
 export class PathSecurityError extends Error {
   constructor(message: string) {
@@ -33,9 +34,27 @@ const SECRET_BASENAMES = new Set([
   "secrets.yml",
 ]);
 
-const SECRET_DIRS = new Set([".ssh", ".aws", ".gnupg", ".kube"]);
+const SECRET_DIRS = new Set([".ssh", ".aws", ".gnupg", ".kube", "secrets"]);
 const SECRET_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".crt", ".der", ".jks", ".keystore", ".kdbx"];
 const SAFE_ENV_EXAMPLES = new Set([".env.example", ".env.sample", ".env.template"]);
+
+const BINARY_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
+  ".pdf", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+  ".mp3", ".mp4", ".mov", ".avi", ".wav", ".ogg", ".webm",
+  ".woff", ".woff2", ".ttf", ".otf", ".eot",
+  ".wasm", ".exe", ".dll", ".so", ".dylib", ".class", ".jar",
+  ".pyc", ".pyo", ".o", ".a", ".bin", ".dat", ".db", ".sqlite", ".sqlite3",
+  ".map", ".lockb", ".DS_Store",
+]);
+
+/** True when a repo-relative path has a binary file extension. */
+export function isBinaryPath(relPath: string): boolean {
+  const base = relPath.split("/").pop() ?? "";
+  const lower = base.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  return dot >= 0 && BINARY_EXTENSIONS.has(lower.slice(dot));
+}
 
 /** True when a repo-relative path looks like a credential/secret file. */
 export function isSecretPath(relPath: string): boolean {
@@ -208,11 +227,181 @@ export function resolveGeneratedPath(root: string, relPath: string): string {
   return full;
 }
 
+export type RepoPathFailureReason =
+  | "invalid-path"
+  | "outside-repository"
+  | "missing"
+  | "dangling-symlink"
+  | "secret"
+  | "directory-symlink"
+  | "not-a-file"
+  | "binary";
+
+export interface AccessibleRepoPath {
+  /** Canonical repository root. */
+  root: string;
+  /** Normalized repository-relative requested path. */
+  requestedPath: string;
+  /** Lexical absolute path inside the repository. */
+  fullPath: string;
+  /** Canonical repository-relative target path. */
+  canonicalPath: string;
+  /** Canonical absolute target path. */
+  canonicalFullPath: string;
+  /** True when the final requested component is a symlink. */
+  isSymlink: boolean;
+  isFile: boolean;
+  isDirectory: boolean;
+}
+
+export interface ResolveAccessibleOptions {
+  /** Require the resolved target to be a regular file. */
+  requireFile?: boolean;
+  /** Reject binary extensions on either requested or canonical path. */
+  rejectBinary?: boolean;
+  /** Reject directory symlinks anywhere in the requested path (default true). */
+  rejectDirectorySymlinks?: boolean;
+}
+
+export type ResolveAccessibleResult =
+  | { ok: true; path: AccessibleRepoPath }
+  | { ok: false; reason: RepoPathFailureReason };
+
+function accessFailure(reason: RepoPathFailureReason): ResolveAccessibleResult {
+  return { ok: false, reason };
+}
+
+/**
+ * Shared safety boundary for reading or fingerprinting repository files.
+ * Validates the requested path, containment, lexical and canonical secret
+ * rules, symlink resolution, and canonical file type before returning path
+ * information. Never reads file contents.
+ */
+export function resolveAccessibleRepoPath(
+  root: string,
+  relPath: string,
+  opts: ResolveAccessibleOptions = {},
+): ResolveAccessibleResult {
+  let normalized: string;
+  try {
+    normalized = normalizeInputPath(relPath);
+  } catch {
+    return accessFailure("invalid-path");
+  }
+
+  const lexRoot = resolve(root);
+  const full = resolve(lexRoot, normalized);
+  if (!isInside(lexRoot, full)) return accessFailure("outside-repository");
+
+  const requestedRel = relative(lexRoot, full).split(sep).join("/");
+  if (isSecretPath(normalized) || isSecretPath(requestedRel)) {
+    return accessFailure("secret");
+  }
+
+  let realR: string;
+  try {
+    realR = realRoot(root);
+  } catch {
+    return accessFailure("outside-repository");
+  }
+
+  // Walk up to the nearest existing entry (including dangling symlinks),
+  // resolving symlinks along the way so a symlink can never escape the root.
+  let probe = full;
+  while (!lexists(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (lexists(probe)) {
+    let realProbe: string;
+    try {
+      realProbe = realpathSync(probe);
+    } catch {
+      return accessFailure("dangling-symlink");
+    }
+    if (!isInside(realR, realProbe)) return accessFailure("outside-repository");
+  }
+
+  if (!lexists(full)) return accessFailure("missing");
+
+  let realFull: string;
+  try {
+    realFull = realpathSync(full);
+  } catch {
+    return accessFailure("dangling-symlink");
+  }
+  if (!isInside(realR, realFull)) return accessFailure("outside-repository");
+
+  const canonicalPath = relative(realR, realFull).split(sep).join("/");
+  if (isSecretPath(canonicalPath)) return accessFailure("secret");
+
+  let isSymlink = false;
+  let isFile = false;
+  let isDirectory = false;
+  try {
+    isSymlink = lstatSync(full).isSymbolicLink();
+    const targetStat = statSync(full);
+    isFile = targetStat.isFile();
+    isDirectory = targetStat.isDirectory();
+  } catch {
+    return accessFailure("dangling-symlink");
+  }
+
+  // Detect directory symlinks in any requested path component. Final file
+  // symlinks remain supported, but traversing symlinked directories does not.
+  let hasDirectorySymlink = false;
+  let cursor = lexRoot;
+  for (const segment of requestedRel ? requestedRel.split("/") : []) {
+    cursor = resolve(cursor, segment);
+    if (!lexists(cursor)) break;
+    try {
+      if (lstatSync(cursor).isSymbolicLink()) {
+        try {
+          if (statSync(cursor).isDirectory()) hasDirectorySymlink = true;
+        } catch {
+          return accessFailure("dangling-symlink");
+        }
+      }
+    } catch {
+      return accessFailure("dangling-symlink");
+    }
+  }
+  if (hasDirectorySymlink && opts.rejectDirectorySymlinks !== false) {
+    return accessFailure("directory-symlink");
+  }
+
+  if (opts.requireFile && !isFile) return accessFailure("not-a-file");
+  if (
+    opts.rejectBinary &&
+    (isBinaryPath(requestedRel) || isBinaryPath(canonicalPath))
+  ) {
+    return accessFailure("binary");
+  }
+
+  return {
+    ok: true,
+    path: {
+      root: realR,
+      requestedPath: requestedRel,
+      fullPath: full,
+      canonicalPath,
+      canonicalFullPath: realFull,
+      isSymlink,
+      isFile,
+      isDirectory,
+    },
+  };
+}
+
 export function safeReadFile(root: string, relPath: string): string | null {
   try {
-    const full = resolveRepoPath(root, relPath);
-    if (isSecretPath(relPath)) return null;
-    return readFileSync(full, "utf-8");
+    const resolved = resolveAccessibleRepoPath(root, relPath, {
+      requireFile: true,
+      rejectBinary: true,
+    });
+    if (!resolved.ok) return null;
+    return readFileSync(resolved.path.canonicalFullPath, "utf-8");
   } catch {
     return null;
   }

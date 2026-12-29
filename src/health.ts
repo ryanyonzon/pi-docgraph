@@ -88,10 +88,21 @@ export function collectChangedFiles(
   const oldFingerprints = previousSourceFingerprints ?? {};
   const newFingerprints = currentSourceFingerprints ?? {};
   for (const p of new Set([...Object.keys(oldFingerprints), ...Object.keys(newFingerprints)])) {
-    if (oldFiles[p] || newFiles[p]) continue;
+    if (changes.has(p)) continue;
     const oldHash = oldFingerprints[p];
     const newHash = newFingerprints[p];
     if (oldHash === newHash) continue;
+    const indexed = oldFiles[p] || newFiles[p];
+    if (indexed) {
+      // Only reconcile a modified indexed file whose index entry already
+      // matches the new fingerprint (e.g. a previously partial persistence
+      // where the index was written but the manifest was not). Reference
+      // additions/removals for existing files are not file changes.
+      if (oldHash && newHash && oldFiles[p]?.hash === newFiles[p]?.hash) {
+        changes.set(p, { path: p, status: "modified" });
+      }
+      continue;
+    }
     if (oldHash && !newHash) changes.set(p, { path: p, status: "deleted" });
     else if (!oldHash && newHash) changes.set(p, { path: p, status: "added" });
     else changes.set(p, { path: p, status: "modified" });

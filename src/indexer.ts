@@ -1,15 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { basename, posix } from "node:path";
 
 import { INDEX_PATH, loadConfig } from "./config.js";
 import { scanRepoFiles } from "./scan.js";
-import {
-  resolveRepoPath,
-  safeExists,
-  safeReadFile,
-  writeGenerated,
-} from "./security.js";
+import { safeExists, safeReadFile, writeGenerated } from "./security.js";
 import { analyzeFile, languageForPath } from "./languages/index.js";
 import type {
   IndexedFile,
@@ -112,12 +106,7 @@ function parseJson(text: string | null): PackageJson | null {
 }
 
 function readPackageJsonAt(root: string, relPath: string): PackageJson | null {
-  try {
-    const full = resolveRepoPath(root, relPath);
-    return parseJson(readFileSync(full, "utf-8"));
-  } catch {
-    return null;
-  }
+  return parseJson(safeReadFile(root, relPath));
 }
 
 function detectPackageManager(root: string): string | null {
@@ -299,9 +288,9 @@ export interface BuildIndexResult {
 
 export function readIndex(root: string): ProjectIndex | null {
   try {
-    const full = resolveRepoPath(root, INDEX_PATH);
-    if (!existsSync(full)) return null;
-    const parsed = JSON.parse(readFileSync(full, "utf-8")) as ProjectIndex;
+    const raw = safeReadFile(root, INDEX_PATH);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as ProjectIndex;
     if (parsed.version !== INDEX_VERSION) return null;
     return parsed;
   } catch {

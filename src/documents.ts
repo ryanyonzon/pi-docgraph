@@ -1,4 +1,3 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
 import { posix } from "node:path";
 
 import { MANIFEST_PATH, loadConfig } from "./config.js";
@@ -12,8 +11,9 @@ import {
 } from "./markdown.js";
 import { isBinaryPath, scanRepoFiles } from "./scan.js";
 import {
-  PathSecurityError,
-  resolveRepoPath,
+  resolveAccessibleRepoPath,
+  type AccessibleRepoPath,
+  type RepoPathFailureReason,
   safeExists,
   safeReadFile,
   writeGenerated,
@@ -164,27 +164,88 @@ export function discoverSourceRefs(
 
 type FingerprintResult =
   | { ok: true; hash: string }
-  | { ok: false; reason: "missing" | "unfingerprintable" };
+  | { ok: false; reason: "missing" | "unfingerprintable"; message?: string };
+
+type SourceIssueInfo = Pick<StructuralIssue, "kind" | "message">;
+
+function sourceIssueForFailure(target: string, reason: RepoPathFailureReason): SourceIssueInfo {
+  switch (reason) {
+    case "missing":
+      return { kind: "missing-file", message: `Missing source reference: ${target}` };
+    case "invalid-path":
+    case "outside-repository":
+      return { kind: "missing-file", message: `Source reference escapes repository: ${target}` };
+    case "dangling-symlink":
+      return {
+        kind: "unfingerprintable-source",
+        message: `Unfingerprintable source reference: ${target} — symlink target is missing`,
+      };
+    case "secret":
+      return {
+        kind: "unfingerprintable-source",
+        message: `Unfingerprintable source reference: ${target} — excluded for security reasons`,
+      };
+    case "directory-symlink":
+      return {
+        kind: "unfingerprintable-source",
+        message: `Unfingerprintable source reference: ${target} — symlinked directories are not supported`,
+      };
+    case "binary":
+      return {
+        kind: "unfingerprintable-source",
+        message: `Unfingerprintable source reference: ${target} — binary files cannot be fingerprinted`,
+      };
+    case "not-a-file":
+      return {
+        kind: "unfingerprintable-source",
+        message: `Unfingerprintable source reference: ${target} — not a regular file`,
+      };
+  }
+}
+
+type SourcePathInspection =
+  | { ok: true; info: AccessibleRepoPath }
+  | { ok: false; reason: RepoPathFailureReason };
+
+function inspectSourcePath(root: string, refPath: string): SourcePathInspection {
+  const resolved = resolveAccessibleRepoPath(root, refPath, {
+    requireFile: false,
+    rejectBinary: false,
+    rejectDirectorySymlinks: true,
+  });
+  return resolved.ok
+    ? { ok: true, info: resolved.path }
+    : { ok: false, reason: resolved.reason };
+}
 
 /** Fingerprint any readable text source file, independent of AST indexing. */
 export function fingerprintSourceFile(root: string, relPath: string): FingerprintResult {
-  let full: string;
-  try {
-    full = resolveRepoPath(root, relPath);
-  } catch {
-    return { ok: false, reason: "unfingerprintable" };
+  const resolved = resolveAccessibleRepoPath(root, relPath, {
+    requireFile: true,
+    rejectBinary: true,
+  });
+  if (!resolved.ok) {
+    if (resolved.reason === "missing") return { ok: false, reason: "missing" };
+    return {
+      ok: false,
+      reason: "unfingerprintable",
+      message: sourceIssueForFailure(relPath, resolved.reason).message,
+    };
   }
-  try {
-    if (!existsSync(full)) return { ok: false, reason: "missing" };
-    const stat = statSync(full);
-    if (!stat.isFile()) return { ok: false, reason: "unfingerprintable" };
-  } catch {
-    return { ok: false, reason: "unfingerprintable" };
+  if (isBinaryPath(resolved.path.canonicalPath) || isBinaryPath(relPath)) {
+    return {
+      ok: false,
+      reason: "unfingerprintable",
+      message: `Unfingerprintable source reference: ${relPath} — binary files cannot be fingerprinted`,
+    };
   }
-  if (isBinaryPath(relPath)) return { ok: false, reason: "unfingerprintable" };
   const content = safeReadFile(root, relPath);
   if (content === null || content.includes("\0")) {
-    return { ok: false, reason: "unfingerprintable" };
+    return {
+      ok: false,
+      reason: "unfingerprintable",
+      message: `Unfingerprintable source reference: ${relPath}`,
+    };
   }
   return { ok: true, hash: sha256(content) };
 }
@@ -195,20 +256,11 @@ function resolveRefSources(
   index: ProjectIndex,
   scannedPaths?: readonly string[],
 ): string[] {
-  let full: string;
-  try {
-    full = resolveRepoPath(root, ref.path);
-  } catch {
-    return [];
-  }
-  let stat;
-  try {
-    stat = statSync(full);
-  } catch {
-    return [];
-  }
-  if (stat.isFile()) return [ref.path];
-  if (!stat.isDirectory()) return [];
+  const inspected = inspectSourcePath(root, ref.path);
+  if (!inspected.ok) return [];
+  const info = inspected.info;
+  if (info.isFile) return [ref.path];
+  if (!info.isDirectory) return [];
   const prefix = `${ref.path}/`;
   const paths = new Set<string>();
   for (const p of Object.keys(index.files)) {
@@ -238,47 +290,30 @@ export function validateDocument(
   const issues: StructuralIssue[] = [];
 
   for (const ref of refs) {
-    let exists = false;
-    try {
-      const full = resolveRepoPath(root, ref.path);
-      exists = existsSync(full);
-    } catch (err) {
-      const message =
-        err instanceof PathSecurityError
-          ? `Source reference escapes repository: ${ref.path}`
-          : `Missing source reference: ${ref.path}`;
-      issues.push({ kind: "missing-file", target: ref.path, message });
-      continue;
-    }
-    if (!exists) {
-      issues.push({
-        kind: "missing-file",
-        target: ref.path,
-        message: `Missing source reference: ${ref.path}`,
-      });
-      continue;
-    }
-    try {
-      const stat = statSync(resolveRepoPath(root, ref.path));
-      if (stat.isFile()) {
-        const fp = fingerprintSourceFile(root, ref.path);
-        if (!fp.ok) {
-          issues.push({
-            kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
-            target: ref.path,
-            message:
-              fp.reason === "missing"
-                ? `Missing source reference: ${ref.path}`
-                : `Unfingerprintable source reference: ${ref.path}`,
-          });
-        }
+    const inspected = inspectSourcePath(root, ref.path);
+    if (!inspected.ok) {
+      const issue = sourceIssueForFailure(ref.path, inspected.reason);
+      issues.push({ ...issue, target: ref.path });
+      if (
+        inspected.reason === "missing" ||
+        inspected.reason === "invalid-path" ||
+        inspected.reason === "outside-repository"
+      ) {
+        continue;
       }
-    } catch {
-      issues.push({
-        kind: "unfingerprintable-source",
-        target: ref.path,
-        message: `Unfingerprintable source reference: ${ref.path}`,
-      });
+    } else if (inspected.info.isFile) {
+      const fp = fingerprintSourceFile(root, ref.path);
+      if (!fp.ok) {
+        issues.push({
+          kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
+          target: ref.path,
+          message:
+            fp.message ??
+            (fp.reason === "missing"
+              ? `Missing source reference: ${ref.path}`
+              : `Unfingerprintable source reference: ${ref.path}`),
+        });
+      }
     }
     if (ref.symbol && !symbolExists(index, ref.path, ref.symbol)) {
       issues.push({
@@ -296,10 +331,18 @@ export function validateDocument(
 export function computeVerificationState(
   doc: Pick<DocumentRecord, "hash" | "sources" | "structural" | "verification"> & {
     sourceFingerprints?: Record<string, string>;
+    refs?: SourceRef[];
   },
   index: ProjectIndex,
 ): VerificationState {
-  if (!doc.structural.valid) return "invalid";
+  if (!doc.structural.valid || doc.structural.issues.length > 0) return "invalid";
+  const unresolvedRef = doc.structural.issues.some((issue) => {
+    if (issue.kind !== "missing-file" && issue.kind !== "unfingerprintable-source") {
+      return false;
+    }
+    return !doc.refs || doc.refs.some((ref) => ref.path === issue.target);
+  });
+  if (unresolvedRef) return "invalid";
   const v = doc.verification;
   if (!v.reviewedAt || !v.reviewedBy || !v.reviewedDocHash || !v.reviewedSources) {
     return "unverified";
@@ -340,11 +383,8 @@ export function analyzeDocument(
   const headings = parseHeadings(raw);
   const refs = discoverSourceRefs(root, path, raw, metadata, index);
   const hasDirectoryRef = refs.some((r) => {
-    try {
-      return statSync(resolveRepoPath(root, r.path)).isDirectory();
-    } catch {
-      return false;
-    }
+    const inspected = inspectSourcePath(root, r.path);
+    return inspected.ok && inspected.info.isDirectory;
   });
   const scannedPaths = hasDirectoryRef
     ? scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path)
@@ -363,9 +403,10 @@ export function analyzeDocument(
         kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
         target: source,
         message:
-          fp.reason === "missing"
+          fp.message ??
+          (fp.reason === "missing"
             ? `Missing source reference: ${source}`
-            : `Unfingerprintable source reference: ${source}`,
+            : `Unfingerprintable source reference: ${source}`),
       });
     }
   }
@@ -400,9 +441,9 @@ export function analyzeDocument(
 
 export function loadManifest(root: string): Manifest | null {
   try {
-    const full = resolveRepoPath(root, MANIFEST_PATH);
-    if (!existsSync(full)) return null;
-    const parsed = JSON.parse(readFileSync(full, "utf-8")) as Manifest;
+    const raw = safeReadFile(root, MANIFEST_PATH);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as Manifest;
     if (parsed.version !== MANIFEST_VERSION || !parsed.documents) return null;
     return parsed;
   } catch {

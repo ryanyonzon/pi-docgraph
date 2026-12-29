@@ -1,7 +1,9 @@
-import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { isSecretPath, resolveRepoPath } from "./security.js";
+import { isBinaryPath, isSecretPath, safeReadFile } from "./security.js";
+
+export { isBinaryPath } from "./security.js";
 
 export const DEFAULT_EXCLUDED_DIRS = new Set([
   ".git",
@@ -25,16 +27,6 @@ export const DEFAULT_EXCLUDED_DIRS = new Set([
   ".idea",
   ".vscode",
   ".docgraph",
-]);
-
-const BINARY_EXTENSIONS = new Set([
-  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
-  ".pdf", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
-  ".mp3", ".mp4", ".mov", ".avi", ".wav", ".ogg", ".webm",
-  ".woff", ".woff2", ".ttf", ".otf", ".eot",
-  ".wasm", ".exe", ".dll", ".so", ".dylib", ".class", ".jar",
-  ".pyc", ".pyo", ".o", ".a", ".bin", ".dat", ".db", ".sqlite", ".sqlite3",
-  ".map", ".lockb", ".DS_Store",
 ]);
 
 const SKIPPED_FILENAMES = new Set([
@@ -140,22 +132,13 @@ export function isIgnored(
 export function loadIgnoreRules(root: string, extraExclude: string[] = []): IgnoreRule[] {
   const rules: IgnoreRule[] = [];
   try {
-    const full = resolveRepoPath(root, ".gitignore");
-    if (existsSync(full)) {
-      rules.push(...parseIgnoreLines(readFileSync(full, "utf-8").split("\n")));
-    }
+    const raw = safeReadFile(root, ".gitignore");
+    if (raw !== null) rules.push(...parseIgnoreLines(raw.split("\n")));
   } catch {
     /* ignore unreadable .gitignore */
   }
   rules.push(...parseIgnoreLines(extraExclude));
   return rules;
-}
-
-export function isBinaryPath(relPath: string): boolean {
-  const base = relPath.split("/").pop() ?? "";
-  const lower = base.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  return dot >= 0 && BINARY_EXTENSIONS.has(lower.slice(dot));
 }
 
 export function isBinaryOrSkipped(relPath: string): boolean {
