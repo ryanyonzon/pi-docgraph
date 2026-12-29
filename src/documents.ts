@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { posix } from "node:path";
 
 import { MANIFEST_PATH, loadConfig } from "./config.js";
@@ -10,7 +10,7 @@ import {
   validateLinks,
   extractTitle,
 } from "./markdown.js";
-import { scanRepoFiles } from "./scan.js";
+import { isBinaryPath, scanRepoFiles } from "./scan.js";
 import {
   PathSecurityError,
   resolveRepoPath,
@@ -123,6 +123,21 @@ export function discoverSourceRefs(
   }
 
   // Inline code path mentions: `src/auth/auth.service.ts`, `src/auth/`, `src/x.ts#Symbol`.
+  let scannedPathsSet: Set<string> | null = null;
+  const isScannedSourcePath = (p: string): boolean => {
+    if (p === ".docgraph" || p.startsWith(".docgraph/")) return false;
+    if (!scannedPathsSet) {
+      scannedPathsSet = new Set(
+        scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path),
+      );
+    }
+    if (scannedPathsSet.has(p)) return true;
+    const prefix = `${p}/`;
+    for (const f of scannedPathsSet) {
+      if (f.startsWith(prefix)) return true;
+    }
+    return false;
+  };
   const codeRe = /`([^`\n]+)`/g;
   let match: RegExpExecArray | null;
   while ((match = codeRe.exec(raw)) !== null) {
@@ -135,7 +150,11 @@ export function discoverSourceRefs(
     const resolved = /^(?:\.\.?\/)/.test(path)
       ? normalizeRefPath(posix.join(posix.dirname(sourcePath), path))
       : path;
-    if (!fileExistsInIndex(resolved) && !dirExistsInIndex(resolved)) continue;
+    if (!fileExistsInIndex(resolved) && !dirExistsInIndex(resolved)) {
+      if (resolved === ".docgraph" || resolved.startsWith(".docgraph/")) continue;
+      if (/\.(md|mdx)$/i.test(resolved)) continue;
+      if (!safeExists(root, resolved) || !isScannedSourcePath(resolved)) continue;
+    }
     // Reject refs captured inside link hrefs (they are links, not code spans).
     add(resolved, symbol, "mention", false);
   }
@@ -143,15 +162,64 @@ export function discoverSourceRefs(
   return refs;
 }
 
-function resolveRefSources(ref: SourceRef, index: ProjectIndex, indexDirs: Set<string>): string[] {
-  if (index.files[ref.path]) return [ref.path];
-  if (indexDirs.has(ref.path)) {
-    const prefix = `${ref.path}/`;
-    return Object.keys(index.files)
-      .filter((p) => p.startsWith(prefix))
-      .sort();
+type FingerprintResult =
+  | { ok: true; hash: string }
+  | { ok: false; reason: "missing" | "unfingerprintable" };
+
+/** Fingerprint any readable text source file, independent of AST indexing. */
+export function fingerprintSourceFile(root: string, relPath: string): FingerprintResult {
+  let full: string;
+  try {
+    full = resolveRepoPath(root, relPath);
+  } catch {
+    return { ok: false, reason: "unfingerprintable" };
   }
-  return [];
+  try {
+    if (!existsSync(full)) return { ok: false, reason: "missing" };
+    const stat = statSync(full);
+    if (!stat.isFile()) return { ok: false, reason: "unfingerprintable" };
+  } catch {
+    return { ok: false, reason: "unfingerprintable" };
+  }
+  if (isBinaryPath(relPath)) return { ok: false, reason: "unfingerprintable" };
+  const content = safeReadFile(root, relPath);
+  if (content === null || content.includes("\0")) {
+    return { ok: false, reason: "unfingerprintable" };
+  }
+  return { ok: true, hash: sha256(content) };
+}
+
+function resolveRefSources(
+  root: string,
+  ref: SourceRef,
+  index: ProjectIndex,
+  scannedPaths?: readonly string[],
+): string[] {
+  let full: string;
+  try {
+    full = resolveRepoPath(root, ref.path);
+  } catch {
+    return [];
+  }
+  let stat;
+  try {
+    stat = statSync(full);
+  } catch {
+    return [];
+  }
+  if (stat.isFile()) return [ref.path];
+  if (!stat.isDirectory()) return [];
+  const prefix = `${ref.path}/`;
+  const paths = new Set<string>();
+  for (const p of Object.keys(index.files)) {
+    if (p.startsWith(prefix)) paths.add(p);
+  }
+  const scanned =
+    scannedPaths ?? scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path);
+  for (const p of scanned) {
+    if (p.startsWith(prefix) && !/\.(md|mdx)$/i.test(p)) paths.add(p);
+  }
+  return [...paths].sort();
 }
 
 function symbolExists(index: ProjectIndex, path: string, symbol: string): boolean {
@@ -190,6 +258,28 @@ export function validateDocument(
       });
       continue;
     }
+    try {
+      const stat = statSync(resolveRepoPath(root, ref.path));
+      if (stat.isFile()) {
+        const fp = fingerprintSourceFile(root, ref.path);
+        if (!fp.ok) {
+          issues.push({
+            kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
+            target: ref.path,
+            message:
+              fp.reason === "missing"
+                ? `Missing source reference: ${ref.path}`
+                : `Unfingerprintable source reference: ${ref.path}`,
+          });
+        }
+      }
+    } catch {
+      issues.push({
+        kind: "unfingerprintable-source",
+        target: ref.path,
+        message: `Unfingerprintable source reference: ${ref.path}`,
+      });
+    }
     if (ref.symbol && !symbolExists(index, ref.path, ref.symbol)) {
       issues.push({
         kind: "missing-symbol",
@@ -204,7 +294,9 @@ export function validateDocument(
 }
 
 export function computeVerificationState(
-  doc: Pick<DocumentRecord, "hash" | "sources" | "structural" | "verification">,
+  doc: Pick<DocumentRecord, "hash" | "sources" | "structural" | "verification"> & {
+    sourceFingerprints?: Record<string, string>;
+  },
   index: ProjectIndex,
 ): VerificationState {
   if (!doc.structural.valid) return "invalid";
@@ -218,8 +310,10 @@ export function computeVerificationState(
   if (current.length !== reviewed.length) return "needs-review";
   for (let i = 0; i < current.length; i++) {
     if (current[i] !== reviewed[i]) return "needs-review";
-    const currentHash = index.files[current[i]!]?.hash;
-    if (currentHash !== v.reviewedSources[current[i]!]) return "needs-review";
+    const currentHash = doc.sourceFingerprints
+      ? doc.sourceFingerprints[current[i]!]
+      : index.files[current[i]!]?.hash;
+    if (!currentHash || currentHash !== v.reviewedSources[current[i]!]) return "needs-review";
   }
   return "verified";
 }
@@ -245,9 +339,42 @@ export function analyzeDocument(
   const metadata = parseMetadata(raw, path);
   const headings = parseHeadings(raw);
   const refs = discoverSourceRefs(root, path, raw, metadata, index);
-  const indexDirs = directorySet(index);
-  const sources = [...new Set(refs.flatMap((r) => resolveRefSources(r, index, indexDirs)))].sort();
+  const hasDirectoryRef = refs.some((r) => {
+    try {
+      return statSync(resolveRepoPath(root, r.path)).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  const scannedPaths = hasDirectoryRef
+    ? scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path)
+    : undefined;
+  const sources = [
+    ...new Set(refs.flatMap((r) => resolveRefSources(root, r, index, scannedPaths))),
+  ].sort();
+  const sourceFingerprints: Record<string, string> = {};
+  const fingerprintIssues: StructuralIssue[] = [];
+  for (const source of sources) {
+    const fp = fingerprintSourceFile(root, source);
+    if (fp.ok) {
+      sourceFingerprints[source] = fp.hash;
+    } else {
+      fingerprintIssues.push({
+        kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
+        target: source,
+        message:
+          fp.reason === "missing"
+            ? `Missing source reference: ${source}`
+            : `Unfingerprintable source reference: ${source}`,
+      });
+    }
+  }
   const structuralIssues = validateDocument(root, path, raw, refs, index);
+  for (const issue of fingerprintIssues) {
+    if (!structuralIssues.some((i) => i.kind === issue.kind && i.target === issue.target)) {
+      structuralIssues.push(issue);
+    }
+  }
   const verification = existing?.verification
     ? { ...existing.verification, reviewedSources: existing.verification.reviewedSources ? { ...existing.verification.reviewedSources } : null }
     : defaultVerification();
@@ -259,6 +386,7 @@ export function analyzeDocument(
     metadata,
     refs,
     sources,
+    sourceFingerprints,
     verification,
     structural: {
       valid: structuralIssues.length === 0,
@@ -349,7 +477,9 @@ export function recordReview(
     }
     const reviewedSources: Record<string, string> = {};
     for (const sourcePath of doc.sources) {
-      const hash = index.files[sourcePath]?.hash;
+      const hash = doc.sourceFingerprints
+        ? doc.sourceFingerprints[sourcePath]
+        : index.files[sourcePath]?.hash;
       if (hash) reviewedSources[sourcePath] = hash;
     }
     doc.verification = {

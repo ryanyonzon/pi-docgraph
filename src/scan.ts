@@ -151,14 +151,18 @@ export function loadIgnoreRules(root: string, extraExclude: string[] = []): Igno
   return rules;
 }
 
+export function isBinaryPath(relPath: string): boolean {
+  const base = relPath.split("/").pop() ?? "";
+  const lower = base.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  return dot >= 0 && BINARY_EXTENSIONS.has(lower.slice(dot));
+}
+
 export function isBinaryOrSkipped(relPath: string): boolean {
   const base = relPath.split("/").pop() ?? "";
   if (SKIPPED_FILENAMES.has(base)) return true;
   if (base.endsWith(".min.js") || base.endsWith(".min.css")) return true;
-  const lower = base.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  if (dot >= 0 && BINARY_EXTENSIONS.has(lower.slice(dot))) return true;
-  return false;
+  return isBinaryPath(relPath);
 }
 
 export interface ScannedFile {

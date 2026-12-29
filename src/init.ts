@@ -1,7 +1,8 @@
-import { ensureConfig, loadConfig } from "./config.js";
+import { CONFIG_PATH, ensureConfig, loadConfig } from "./config.js";
 import { buildManifest, loadManifest, writeManifest } from "./documents.js";
 import { buildIndex, readIndex, writeIndex } from "./indexer.js";
 import { scaffoldDocs, type ScaffoldResult } from "./scaffold.js";
+import { safeExists } from "./security.js";
 import type { Manifest, ProjectIndex } from "./types.js";
 
 export interface InitOptions {
@@ -19,7 +20,12 @@ export interface InitResult {
 
 /** Initialize or refresh the workspace. Idempotent; never overwrites user docs. */
 export function initService(root: string, opts: InitOptions = {}): InitResult {
-  ensureConfig(root);
+  const hadConfig = safeExists(root, CONFIG_PATH);
+  if (!ensureConfig(root) && !hadConfig) {
+    throw new Error(
+      "Failed to persist Docgraph config (.docgraph/config.json). Check repository write permissions.",
+    );
+  }
   loadConfig(root);
 
   const oldIndex = opts.force ? null : readIndex(root);
@@ -34,8 +40,16 @@ export function initService(root: string, opts: InitOptions = {}): InitResult {
   const existingManifest = loadManifest(root);
   const manifest = buildManifest(root, index, existingManifest);
 
-  writeIndex(root, index);
-  writeManifest(root, manifest);
+  if (!writeIndex(root, index)) {
+    throw new Error(
+      "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",
+    );
+  }
+  if (!writeManifest(root, manifest)) {
+    throw new Error(
+      "Failed to persist Docgraph manifest (.docgraph/manifest.json). Check repository write permissions.",
+    );
+  }
 
   return {
     index,

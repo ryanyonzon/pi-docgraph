@@ -6,7 +6,7 @@
 >
 > **Source of Truth:** Codebase (implementation is authoritative)
 >
-> **Last Updated:** 2026-12-29
+> **Last Updated:** 2026-12-30
 >
 > **Depends On:** [AGENTS.md](../AGENTS.md)
 >
@@ -24,8 +24,8 @@ Core invariant: code is the source of truth. Documentation is associated with so
 
 1. **Discovery** (`src/scan.ts`, `src/indexer.ts`, `src/languages/`) walks the repository respecting `.gitignore`, config exclusions, secret/binary/lockfile filters, and skips symlinks.
 2. **Indexing** writes `.docgraph/index.json`: project/workspace metadata, stack, commands, directories, entry points, important files, per-file hashes/symbols/imports/exports/routes/env names/models, internal dependencies, aggregated routes/models/env vars, tests and test targets. Unchanged files are reused by fingerprint; renamed files can reuse parsed analysis by hash.
-3. **Documentation analysis** (`src/markdown.ts`, `src/documents.ts`) parses metadata, headings, links, and source references (`Sources` metadata, Markdown links to source files, inline code path mentions; directories expand to indexed files). `.docgraph/manifest.json` stores document hashes, headings, refs/sources, structural issues, verification attestation, reviewed source hashes, and revision.
-4. **Sync/health** (`src/sync.ts`, `src/health.ts`, `src/git.ts`) refreshes index/docs, combines index fingerprint diffs with git status/diff changes since the manifest revision, validates refs/links, and computes states: `verified`, `needs-review`, `unverified`, `invalid`.
+3. **Documentation analysis** (`src/markdown.ts`, `src/documents.ts`) parses metadata, headings, links, and source references (`Sources` metadata, Markdown links to source files, inline code path mentions; directories expand to all referenced text files). Referenced text sources are fingerprinted independently of AST indexing, so SQL/JSON/YAML/configuration and unsupported-language files still participate in change detection; missing or unfingerprintable references are reported as structural issues. `.docgraph/manifest.json` stores document hashes, headings, refs/sources, current source fingerprints, structural issues, verification attestation, reviewed source hashes, and revision.
+4. **Sync/health** (`src/sync.ts`, `src/health.ts`, `src/git.ts`) refreshes index/docs, combines index and referenced-source fingerprint diffs with git status/diff changes since the manifest revision, validates refs/links, and computes states: `verified`, `needs-review`, `unverified`, `invalid`.
 5. **Retrieval** (`src/context.ts`, `src/read.ts`) serves deterministic ranked context and progressive documentation reads within configured token budgets.
 6. **Integration** (`src/tools/`, `src/commands/`, `src/events/`, `src/cli.ts`) exposes the services to Pi and the shell; `src/metrics.ts` and `src/benchmark.ts` measure retrieval overhead.
 
@@ -39,7 +39,7 @@ Project metadata comes from `package.json` files (root + workspace packages), lo
 
 Explicit source references come from the `Sources:` metadata field; links and inline code paths are discovered automatically. `docs` headers list `Sources` and `Depends On`/`Referenced By` links.
 
-Structural validation is deterministic: referenced files exist inside the repository, symbols exist in indexed files, internal Markdown links and heading anchors resolve. `invalid` means structural issues exist. Semantic verification is never inferred: `docgraph_sync` preserves existing attestations and marks `unverified` or `needs-review`; only `action: "review"` records `reviewedAt`, `reviewedRevision`, `reviewedBy: "agent"`, `reviewedDocHash`, and `reviewedSources` hashes for the current index.
+Structural validation is deterministic: referenced files exist inside the repository, referenced text sources are fingerprintable, symbols exist in indexed files, and internal Markdown links and heading anchors resolve. `invalid` means structural issues exist. Semantic verification is never inferred: `docgraph_sync` preserves existing attestations and marks `unverified` or `needs-review` when the document or any referenced source fingerprint changes; only `action: "review"` records `reviewedAt`, `reviewedRevision`, `reviewedBy: "agent"`, `reviewedDocHash`, and `reviewedSources` fingerprints for the current resolved sources.
 
 `src/health.ts` formats status: document counts by state, source references total/valid/missing, broken links, changed source files, index summary, and per-document reasons such as `src/x.ts changed`, `removed`, `document changed since review`, or missing refs.
 
@@ -63,7 +63,7 @@ Reads reject non-documentation paths, secrets, and traversal. Verification state
 
 ## Security and filesystem safety
 
-`src/security.ts` resolves repo-relative paths with lexical containment and nearest-existing-ancestor `realpath` checks to reject symlink escapes. Safe writes allow only `.docgraph/*` (with `generatedOnly`) or approved doc locations (`README.md`, `AGENTS.md`, `docs/**/*.md`); `noOverwrite` protects existing user docs; existing symlink targets are rejected. `isSecretPath` excludes `.env*` (except examples), keys/certificates, credential files, `.ssh`/`.aws`/`.gnupg`/`.kube`. Indexing never writes source files.
+`src/security.ts` resolves repo-relative paths with lexical containment and nearest-existing-ancestor `realpath` checks to reject symlink escapes. Generated-only writes validate the canonical repository root and exact `.docgraph` directory, rejecting traversal, absolute paths, alternate-separator bypasses, and symlink escapes. Safe writes allow only `.docgraph/*` (with `generatedOnly`) or approved doc locations (`README.md`, `AGENTS.md`, `docs/**/*.md`); `noOverwrite` protects existing user docs; existing symlink targets are rejected. Writes are atomic via a temporary file in the destination directory with cleanup on failure, and init/sync/review fail when required index or manifest persistence fails rather than reporting success. `isSecretPath` excludes `.env*` (except examples), keys/certificates, credential files, `.ssh`/`.aws`/`.gnupg`/`.kube`. Indexing never writes source files.
 
 ## CLI, tools, events, and metrics
 
@@ -74,7 +74,7 @@ Reads reject non-documentation paths, secrets, and traversal. Verification state
 
 ## Testing
 
-`test/` covers security/path/symlink/secret handling, markdown parsing/link validation, discovery/indexing/incremental cache/unsupported languages, sync verification states/structural vs semantic/review/changes/deletions/renames/git, context ranking/budgets/status, progressive read modes/recovery/errors, init idempotency/protected docs/minimal template, tool/command/event Pi integration, CLI behavior, and metrics/benchmark. Commands: `npm test`, `npm run check`, `npm run test:types`, `npm run build`.
+`test/` covers security/path/symlink/secret handling and canonical generated-write containment, markdown parsing/link validation, discovery/indexing/incremental cache/unsupported languages, non-AST source fingerprinting, sync verification states/structural vs semantic/review/changes/deletions/renames/git, persistence failure propagation and atomic-write cleanup, context ranking/budgets/status, progressive read modes/recovery/errors, init idempotency/protected docs/minimal template, tool/command/event Pi integration, CLI behavior, and metrics/benchmark. Commands: `npm test`, `npm run check`, `npm run test:types`, `npm run build`.
 
 ## Related Documentation
 

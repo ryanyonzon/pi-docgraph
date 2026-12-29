@@ -109,3 +109,81 @@ test("secret paths are detected and excluded from indexing", () => {
     cleanupTemp(cwd);
   }
 });
+
+test("writeGenerated enforces canonical .docgraph containment and rejects bypasses", () => {
+  const cwd = makeTempRepo();
+  const outside = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "README.md": "# Original README\n",
+      "AGENTS.md": "# Original Agents\n",
+      "docs/MAINTAINED.md": "# Maintained Guide\n",
+    });
+
+    const attempts = [
+      ".docgraph/../README.md",
+      ".docgraph/../../outside.txt",
+      ".docgraph/nested/../../README.md",
+      ".docgraph\\..\\README.md",
+      ".docgraph\\..\\..\\outside.txt",
+      join(cwd, ".docgraph", "index.json"),
+      "/etc/docgraph-evil.json",
+      "C:\\temp\\evil.json",
+      "C:/temp/evil.json",
+      "\\\\server\\share\\evil.json",
+    ];
+    for (const attempt of attempts) {
+      assert.equal(writeGenerated(cwd, attempt, "unexpected"), false, attempt);
+    }
+
+    assert.equal(writeGenerated(cwd, ".docgraph/../README.md", "hacked"), false);
+    assert.equal(writeGenerated(cwd, ".docgraph/../AGENTS.md", "hacked"), false);
+    assert.equal(writeGenerated(cwd, ".docgraph/../docs/MAINTAINED.md", "hacked"), false);
+    assert.equal(readRepoFile(cwd, "README.md"), "# Original README\n");
+    assert.equal(readRepoFile(cwd, "AGENTS.md"), "# Original Agents\n");
+    assert.equal(readRepoFile(cwd, "docs/MAINTAINED.md"), "# Maintained Guide\n");
+    assert.equal(existsSync(join(outside, "outside.txt")), false);
+
+    // Legitimate nested destinations, including alternate path separators.
+    assert.equal(
+      writeGenerated(cwd, ".docgraph/nested/deep/fingerprint.json", '{"ok":true}'),
+      true,
+    );
+    assert.equal(
+      readRepoFile(cwd, ".docgraph/nested/deep/fingerprint.json"),
+      '{"ok":true}',
+    );
+    assert.equal(writeGenerated(cwd, ".docgraph\\windows\\nested.json", "{}"), true);
+    assert.equal(readRepoFile(cwd, ".docgraph/windows/nested.json"), "{}");
+
+    // Symlink escapes inside .docgraph are rejected for directories and files.
+    symlinkSync(outside, join(cwd, ".docgraph", "escape"));
+    assert.equal(writeGenerated(cwd, ".docgraph/escape/evil.json", "bad"), false);
+    assert.equal(existsSync(join(outside, "evil.json")), false);
+    symlinkSync(join(outside, "dangling.json"), join(cwd, ".docgraph", "dangling.json"));
+    assert.equal(writeGenerated(cwd, ".docgraph/dangling.json", "bad"), false);
+    assert.equal(existsSync(join(outside, "dangling.json")), false);
+
+    assert.equal(
+      safeWriteFile(cwd, ".docgraph/../README.md", "hacked", { generatedOnly: true }),
+      false,
+    );
+    assert.equal(readRepoFile(cwd, "README.md"), "# Original README\n");
+  } finally {
+    cleanupTemp(cwd);
+    cleanupTemp(outside);
+  }
+});
+
+test("writeGenerated rejects a .docgraph directory symlink escape", () => {
+  const cwd = makeTempRepo();
+  const outside = makeTempRepo();
+  try {
+    symlinkSync(outside, join(cwd, ".docgraph"));
+    assert.equal(writeGenerated(cwd, ".docgraph/index.json", "{}"), false);
+    assert.equal(existsSync(join(outside, "index.json")), false);
+  } finally {
+    cleanupTemp(cwd);
+    cleanupTemp(outside);
+  }
+});

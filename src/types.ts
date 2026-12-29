@@ -43,7 +43,8 @@ export interface SourceRef {
 export type StructuralIssueKind =
   | "missing-file"
   | "missing-symbol"
-  | "broken-link";
+  | "broken-link"
+  | "unfingerprintable-source";
 
 export interface StructuralIssue {
   kind: StructuralIssueKind;
@@ -69,8 +70,10 @@ export interface DocumentRecord {
   headings: Heading[];
   metadata: DocMetadata;
   refs: SourceRef[];
-  /** Resolved indexed source files associated with this document. */
+  /** Resolved source files associated with this document. */
   sources: string[];
+  /** SHA-256 fingerprints of resolved source files at analysis time. */
+  sourceFingerprints: Record<string, string>;
   verification: DocumentVerification;
   structural: {
     valid: boolean;

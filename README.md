@@ -135,9 +135,9 @@ project/
 `.docgraph/manifest.json` tracks documentation:
 
 - headings and metadata
-- explicit/discovered source references and resolved source files
-- verification state, review attestation fields, reviewed source fingerprints, doc hash
-- structural validation results
+- explicit/discovered source references and resolved source files (including non-AST text files)
+- current and reviewed source fingerprints, verification state, review attestation fields, doc hash
+- structural validation results (including missing/unfingerprintable sources)
 
 Optional `.docgraph/config.json`:
 
@@ -160,7 +160,7 @@ Exclusions are gitignore-style patterns applied in addition to `.gitignore`.
 |-------|---------|
 | `verified` | Structural checks pass and an agent explicitly reviewed the document against the current document and source fingerprints. |
 | `needs-review` | The document was reviewed before, but the document or an associated source file changed since that review. |
-| `invalid` | A required source reference is missing/invalid, a symbol is missing, or a Markdown link/anchor is broken. |
+| `invalid` | A required source reference is missing/invalid or unfingerprintable, a symbol is missing, or a Markdown link/anchor is broken. |
 | `unverified` | The document has not been reviewed. |
 
 Structural validation (file existence, symbols, links, fingerprints, index integrity) is deterministic. Semantic verification requires examining the implementation; `docgraph_sync` reports structural results and never claims semantic verification by itself.

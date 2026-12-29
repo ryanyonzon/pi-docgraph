@@ -4,9 +4,11 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, posix, resolve, sep } from "node:path";
 
 export class PathSecurityError extends Error {
   constructor(message: string) {
@@ -71,24 +73,55 @@ function lexists(path: string): boolean {
   }
 }
 
-/**
- * Resolve a repo-relative path and guarantee it stays inside the repository.
- * Rejects absolute paths, `..` traversal, NUL bytes, and symlinks that escape
- * the repository root.
- */
-export function resolveRepoPath(root: string, relPath: string): string {
+function normalizeInputPath(relPath: string): string {
   if (typeof relPath !== "string" || relPath.length === 0) {
     throw new PathSecurityError("Path is empty");
   }
   if (relPath.includes("\0")) {
     throw new PathSecurityError("Path contains NUL byte");
   }
-  if (isAbsolute(relPath) || /^[a-zA-Z]:[\\/]/.test(relPath)) {
+  const slashPath = relPath.replace(/\\/g, "/");
+  if (
+    isAbsolute(relPath) ||
+    isAbsolute(slashPath) ||
+    /^[a-zA-Z]:/.test(relPath) ||
+    /^[a-zA-Z]:/.test(slashPath) ||
+    slashPath.startsWith("//")
+  ) {
     throw new PathSecurityError("Absolute paths are not allowed");
   }
+  return slashPath;
+}
+
+/** Normalize a write destination and reject traversal segments outright. */
+function canonicalWritePath(relPath: string): string {
+  const slashPath = normalizeInputPath(relPath);
+  const segments = slashPath.split("/");
+  if (segments.some((segment) => segment === "..")) {
+    throw new PathSecurityError("Path traversal is not allowed");
+  }
+  const normalized = posix.normalize(slashPath);
+  if (
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.startsWith("/")
+  ) {
+    throw new PathSecurityError("Path escapes repository root");
+  }
+  return normalized;
+}
+
+/**
+ * Resolve a repo-relative path and guarantee it stays inside the repository.
+ * Rejects absolute paths, `..` traversal, NUL bytes, and symlinks that escape
+ * the repository root.
+ */
+export function resolveRepoPath(root: string, relPath: string): string {
+  const normalized = normalizeInputPath(relPath);
 
   const lexRoot = resolve(root);
-  const full = resolve(lexRoot, relPath);
+  const full = resolve(lexRoot, normalized);
   if (!isInside(lexRoot, full)) {
     throw new PathSecurityError("Path escapes repository root");
   }
@@ -117,6 +150,64 @@ export function resolveRepoPath(root: string, relPath: string): string {
   return full;
 }
 
+/**
+ * Resolve a generated-file destination and guarantee it stays inside the real
+ * `.docgraph` directory. This validates the lexical path, canonical root,
+ * actual `.docgraph` directory, and existing symlink ancestry.
+ */
+export function resolveGeneratedPath(root: string, relPath: string): string {
+  const normalized = canonicalWritePath(relPath);
+  const realR = realRoot(root);
+  const docDir = resolve(realR, ".docgraph");
+  const full = resolve(realR, normalized);
+  if (full === docDir || !isInside(docDir, full)) {
+    throw new PathSecurityError("Generated path escapes .docgraph");
+  }
+
+  if (lexists(docDir)) {
+    const docStat = lstatSync(docDir);
+    if (docStat.isSymbolicLink()) {
+      throw new PathSecurityError("Generated directory must not be a symlink");
+    }
+    if (!docStat.isDirectory()) {
+      throw new PathSecurityError("Generated directory is not a directory");
+    }
+    let realDocDir: string;
+    try {
+      realDocDir = realpathSync(docDir);
+    } catch {
+      throw new PathSecurityError("Generated directory cannot be resolved");
+    }
+    if (realDocDir !== docDir || !isInside(realR, realDocDir)) {
+      throw new PathSecurityError("Generated directory escapes repository root");
+    }
+  }
+
+  let probe = full;
+  while (!lexists(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (lexists(probe)) {
+    let realProbe: string;
+    try {
+      realProbe = realpathSync(probe);
+    } catch {
+      throw new PathSecurityError("Generated path escapes .docgraph via dangling symlink");
+    }
+    if (isInside(docDir, probe)) {
+      if (!isInside(docDir, realProbe)) {
+        throw new PathSecurityError("Generated path escapes .docgraph via symlink");
+      }
+    } else if (probe !== realR) {
+      throw new PathSecurityError("Generated path escapes .docgraph");
+    }
+  }
+
+  return full;
+}
+
 export function safeReadFile(root: string, relPath: string): string | null {
   try {
     const full = resolveRepoPath(root, relPath);
@@ -137,7 +228,8 @@ export interface SafeWriteOptions {
 /**
  * Write a file inside the repository with containment and write-location
  * checks. Only `.docgraph/*` and approved documentation locations are allowed;
- * source files are never modified.
+ * source files are never modified. Writes are atomic via a temporary file in
+ * the destination directory and cleanup on failure.
  */
 export function safeWriteFile(
   root: string,
@@ -145,39 +237,76 @@ export function safeWriteFile(
   content: string,
   opts: SafeWriteOptions = {},
 ): boolean {
+  let tmpFull: string | null = null;
   try {
-    const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const normalized = canonicalWritePath(relPath);
     if (isSecretPath(normalized)) return false;
 
-    const allowed = opts.generatedOnly
-      ? normalized.startsWith(".docgraph/")
-      : isGeneratedPath(normalized) || isDocPath(normalized);
+    const generated = isGeneratedPath(normalized);
+    const allowed = opts.generatedOnly ? generated : generated || isDocPath(normalized);
     if (!allowed) return false;
 
-    const full = resolveRepoPath(root, normalized);
+    const resolveDestination = () =>
+      generated ? resolveGeneratedPath(root, normalized) : resolveRepoPath(root, normalized);
+
+    let full = resolveDestination();
     if (opts.noOverwrite && lexists(full)) return false;
     if (lexists(full) && lstatSync(full).isSymbolicLink()) return false;
+    if (lexists(full) && lstatSync(full).isDirectory()) return false;
 
     mkdirSync(dirname(full), { recursive: true });
     // Re-check after directory creation in case a bare symlink was resolved.
-    resolveRepoPath(root, normalized);
-    writeFileSync(full, content, "utf-8");
+    full = resolveDestination();
+    if (opts.noOverwrite && lexists(full)) return false;
+    if (lexists(full) && lstatSync(full).isSymbolicLink()) return false;
+    if (lexists(full) && lstatSync(full).isDirectory()) return false;
+
+    const dirRel = posix.dirname(normalized);
+    const tmpName = `.${basename(full)}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1_000_000_000)}.tmp`;
+    const tmpRel = dirRel === "." ? tmpName : `${dirRel}/${tmpName}`;
+    tmpFull = generated ? resolveGeneratedPath(root, tmpRel) : resolveRepoPath(root, tmpRel);
+    if (dirname(tmpFull) !== dirname(full)) return false;
+
+    writeFileSync(tmpFull, content, { encoding: "utf-8", flag: "wx" });
+    renameSync(tmpFull, full);
+    tmpFull = null;
     return true;
   } catch {
+    if (tmpFull !== null) {
+      try {
+        if (lexists(tmpFull)) unlinkSync(tmpFull);
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
     return false;
   }
 }
 
 export function isGeneratedPath(relPath: string): boolean {
-  return relPath.startsWith(".docgraph/");
+  if (typeof relPath !== "string" || relPath.length === 0) return false;
+  try {
+    const slashPath = normalizeInputPath(relPath);
+    if (slashPath.split("/").some((segment) => segment === "..")) return false;
+    return posix.normalize(slashPath).startsWith(".docgraph/");
+  } catch {
+    return false;
+  }
 }
 
 /** Documentation locations Docgraph may create (never source code). */
 export function isDocPath(relPath: string): boolean {
-  const p = relPath.replace(/\\/g, "/");
-  if (p === "README.md" || p === "AGENTS.md") return true;
-  if (p.startsWith("docs/") && /\.(md|mdx)$/i.test(p)) return true;
-  return false;
+  if (typeof relPath !== "string" || relPath.length === 0) return false;
+  try {
+    const slashPath = normalizeInputPath(relPath);
+    if (slashPath.split("/").some((segment) => segment === "..")) return false;
+    const p = posix.normalize(slashPath);
+    if (p === "README.md" || p === "AGENTS.md") return true;
+    if (p.startsWith("docs/") && /\.(md|mdx)$/i.test(p)) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function safeExists(root: string, relPath: string): boolean {

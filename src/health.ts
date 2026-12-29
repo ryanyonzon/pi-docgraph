@@ -52,6 +52,8 @@ export function collectChangedFiles(
   oldIndex: ProjectIndex | null,
   newIndex: ProjectIndex,
   baselineRevision: string | null,
+  previousSourceFingerprints?: Record<string, string>,
+  currentSourceFingerprints?: Record<string, string>,
 ): ChangedFile[] {
   const changes = new Map<string, ChangedFile>();
   const oldFiles = oldIndex?.files ?? {};
@@ -81,6 +83,18 @@ export function collectChangedFiles(
     if (!oldFiles[p] && !consumedAdded.has(p)) {
       changes.set(p, { path: p, status: "added" });
     }
+  }
+
+  const oldFingerprints = previousSourceFingerprints ?? {};
+  const newFingerprints = currentSourceFingerprints ?? {};
+  for (const p of new Set([...Object.keys(oldFingerprints), ...Object.keys(newFingerprints)])) {
+    if (oldFiles[p] || newFiles[p]) continue;
+    const oldHash = oldFingerprints[p];
+    const newHash = newFingerprints[p];
+    if (oldHash === newHash) continue;
+    if (oldHash && !newHash) changes.set(p, { path: p, status: "deleted" });
+    else if (!oldHash && newHash) changes.set(p, { path: p, status: "added" });
+    else changes.set(p, { path: p, status: "modified" });
   }
 
   const addGit = (gitChange: ChangedFile) => {
@@ -124,7 +138,9 @@ export function documentReasons(doc: DocumentRecord, index: ProjectIndex): strin
     const reviewed = doc.verification.reviewedSources ?? {};
     const currentSet = new Set(doc.sources);
     for (const [sourcePath, hash] of Object.entries(reviewed)) {
-      const currentHash = index.files[sourcePath]?.hash;
+      const currentHash = doc.sourceFingerprints
+        ? doc.sourceFingerprints[sourcePath]
+        : index.files[sourcePath]?.hash;
       if (!currentHash) reasons.push(`${sourcePath} removed`);
       else if (currentHash !== hash) reasons.push(`${sourcePath} changed`);
       if (!currentSet.has(sourcePath)) reasons.push(`${sourcePath} no longer referenced`);

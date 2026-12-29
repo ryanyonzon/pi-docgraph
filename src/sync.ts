@@ -5,6 +5,23 @@ import { safeExists } from "./security.js";
 import { buildStatusReport, collectChangedFiles, type StatusReport } from "./health.js";
 import type { Manifest, ProjectIndex } from "./types.js";
 
+function missingPersistenceError(kind: "index" | "manifest"): Error {
+  return new Error(
+    `Failed to persist Docgraph ${kind} (.docgraph/${kind}.json). Check repository write permissions.`,
+  );
+}
+
+function manifestSourceFingerprints(manifest: Manifest | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!manifest) return out;
+  for (const doc of Object.values(manifest.documents)) {
+    for (const [path, hash] of Object.entries(doc.sourceFingerprints ?? {})) {
+      out[path] = hash;
+    }
+  }
+  return out;
+}
+
 export interface WorkspaceSnapshot {
   index: ProjectIndex;
   manifest: Manifest;
@@ -41,14 +58,18 @@ export function refreshWorkspace(
     oldIndex,
     index,
     existingManifest?.revision ?? null,
+    manifestSourceFingerprints(existingManifest),
+    manifestSourceFingerprints(manifest),
   );
   const report = buildStatusReport(manifest, index, changedFiles, {
     initialized: isInitialized(root) || write,
   });
 
   if (write) {
-    writeIndex(root, index);
-    if (opts.createManifest !== false) writeManifest(root, manifest);
+    if (!writeIndex(root, index)) throw missingPersistenceError("index");
+    if (opts.createManifest !== false && !writeManifest(root, manifest)) {
+      throw missingPersistenceError("manifest");
+    }
   }
 
   return { index, manifest, oldIndex, changedFiles, report };
@@ -116,7 +137,7 @@ export function reviewService(
   const report = buildStatusReport(manifest, snapshot.index, snapshot.changedFiles, {
     initialized: true,
   });
-  writeIndex(root, snapshot.index);
-  writeManifest(root, manifest);
+  if (!writeIndex(root, snapshot.index)) throw missingPersistenceError("index");
+  if (!writeManifest(root, manifest)) throw missingPersistenceError("manifest");
   return { manifest, reviewed, missing, report, index: snapshot.index };
 }

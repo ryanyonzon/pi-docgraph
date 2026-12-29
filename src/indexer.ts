@@ -533,7 +533,11 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     },
   };
 
-  if (opts.write !== false) writeIndex(root, index);
+  if (opts.write !== false && !writeIndex(root, index)) {
+    throw new Error(
+      "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",
+    );
+  }
   return index;
 }
 
