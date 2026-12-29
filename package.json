@@ -1,12 +1,14 @@
 {
   "name": "@ryanyonzon/pi-docgraph",
   "version": "0.1.2",
-  "description": "AI-native documentation graph extension for Pi coding agent — selective retrieval, ticket-driven workflows, code-as-the-source-of-truth",
+  "description": "AI-native codebase intelligence and documentation extension for Pi coding agent \u2014 deterministic discovery, context retrieval, source-aware sync, and token-efficient progressive docs",
   "keywords": [
     "pi-package",
     "pi-extension",
     "documentation",
-    "docgraph"
+    "docgraph",
+    "codebase-intelligence",
+    "context-retrieval"
   ],
   "homepage": "https://github.com/ryanyonzon/pi-docgraph#readme",
   "bugs": {
@@ -30,14 +32,30 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "tsx": "^4.23.11",
-    "typescript": "^5.7.0"
+    "tsx": "^4.23.11"
   },
   "scripts": {
-    "build": "tsc --noEmit",
+    "build": "tsc",
     "dev": "tsc --watch --noEmit",
     "check": "tsc --noEmit",
     "test": "tsx --test \"test/**/*.test.ts\"",
-    "test:types": "tsc -p tsconfig.test.json"
-  }
+    "test:types": "tsc -p tsconfig.test.json",
+    "benchmark": "tsx src/benchmark-cli.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "bin": {
+    "pi-docgraph": "./dist/cli.js"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "files": [
+    "dist",
+    "src",
+    ".pi",
+    "AGENTS.md",
+    "README.md",
+    "docs",
+    "LICENSE"
+  ]
 }

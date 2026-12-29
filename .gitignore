@@ -31,3 +31,6 @@ coverage/
 
 # Pi
 .pi/sessions/
+
+# Docgraph runtime metrics
+.docgraph/metrics.json

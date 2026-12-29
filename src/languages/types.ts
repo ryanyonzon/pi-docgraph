@@ -1,0 +1,29 @@
+import type { RouteInfo, SymbolInfo } from "../types.js";
+
+export interface FileAnalysis {
+  language: string;
+  symbols: SymbolInfo[];
+  imports: string[];
+  exports: string[];
+  routes: RouteInfo[];
+  envVars: string[];
+  models: string[];
+}
+
+export interface LanguageAdapter {
+  id: string;
+  extensions: string[];
+  analyze(relPath: string, content: string): FileAnalysis;
+}
+
+export function emptyAnalysis(language: string): FileAnalysis {
+  return {
+    language,
+    symbols: [],
+    imports: [],
+    exports: [],
+    routes: [],
+    envVars: [],
+    models: [],
+  };
+}

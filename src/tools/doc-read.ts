@@ -1,120 +1,72 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 
-import type { ReadDocParams, DocgraphToolDetails } from "../types.js";
-import { readFileSafe, parseMetadata, isInitialized, contentText } from "../utils.js";
+import { recordMetricSafe } from "../metrics.js";
+import { readDocument, type ReadOptions } from "../read.js";
+import { isInitialized } from "../sync.js";
+import { SCHEMA_VERSION } from "../types.js";
+import { contentText } from "../utils.js";
+import { READ_TOOL } from "./definitions.js";
 
 export function registerDocgraphRead(pi: ExtensionAPI): void {
   pi.registerTool({
-    name: "docgraph_read",
-    label: "Docgraph Read",
-    description:
-      "Read a managed documentation file, returning its metadata block and body. Provides context for AI agents to determine relevance before reading the full file.",
-    parameters: Type.Object({
-      path: Type.String({
-        description:
-          "Relative path to the document (e.g. 'AGENTS.md', 'docs/SPEC.md')",
-      }),
-    }),
+    ...READ_TOOL,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const { path } = params as ReadDocParams;
+      const started = Date.now();
+      const p = params as ReadOptions;
 
-      if (!isInitialized(ctx)) {
+      if (!isInitialized(ctx.cwd)) {
+        const text = "Not initialized. Run docgraph_init first.";
         return {
-          content: [
-            {
-              type: "text",
-              text: "Documentation not initialized. Run `docgraph_init` first.",
-            },
-          ],
+          content: [{ type: "text", text }],
           details: {
             action: "read",
             error: "not_initialized",
-            state: { initialized: false, schemaVersion: 1 },
-          } as DocgraphToolDetails,
-        };
-      }
-
-      const raw = readFileSafe(path, ctx.cwd);
-      if (raw === null) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Document not found: ${path}`,
-            },
-          ],
-          details: {
-            action: "read",
-            error: "not_found",
-            path,
-            state: { initialized: true, schemaVersion: 1 },
-          } as DocgraphToolDetails & { path: string },
-        };
-      }
-
-      const metadata = parseMetadata(raw, path);
-
-      // Separate metadata block from body
-      const lines = raw.split("\n");
-      let bodyStart = 0;
-      let inMeta = false;
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i]!.startsWith("> **")) inMeta = true;
-        if (inMeta && !lines[i]!.startsWith(">")) {
-          bodyStart = i;
-          break;
-        }
-      }
-      const body = lines.slice(bodyStart).join("\n").trim();
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: [
-              `## Metadata for \`${path}\``,
-              `- **Purpose:** ${metadata.purpose}`,
-              `- **Audience:** ${metadata.audience}`,
-              `- **Last Updated:** ${metadata.lastUpdated}`,
-              `- **Depends On:** ${metadata.dependsOn.join(", ") || "None"}`,
-              `- **Referenced By:** ${metadata.referencedBy.join(", ") || "Unknown"}`,
-              "",
-              "## Body",
-              body.slice(0, 4000), // Truncate very large docs
-              body.length > 4000 ? "\n\n... (truncated)" : "",
-            ].join("\n"),
+            state: { initialized: false, schemaVersion: SCHEMA_VERSION },
           },
-        ],
+        };
+      }
+
+      const mode = p.mode ?? "summary";
+      const result = readDocument(ctx.cwd, { ...p, mode });
+      recordMetricSafe(ctx.cwd, {
+        kind: "tool",
+        tool: READ_TOOL.name,
+        action: mode,
+        key: `${result.path}#${mode}`,
+        responseText: result.text,
+        latencyMs: Date.now() - started,
+        budget: p.budget,
+        cacheHit: true,
+      });
+      return {
+        content: [{ type: "text", text: result.text }],
         details: {
           action: "read",
-          path,
-          metadata,
-          bodyLength: body.length,
-          state: { initialized: true, schemaVersion: 1 },
-        } as DocgraphToolDetails & { path: string; metadata: typeof metadata; bodyLength: number },
+          path: result.path,
+          mode: result.mode,
+          verificationState: result.state,
+          estimatedTokens: result.estimatedTokens,
+          truncated: result.truncated,
+          ...(result.error ? { error: result.error } : {}),
+          state: { initialized: true, schemaVersion: SCHEMA_VERSION },
+        },
       };
     },
 
     renderCall(args, theme) {
+      const suffix = args.mode ? ` ${args.mode}` : "";
       return new Text(
-        theme.fg("toolTitle", theme.bold("docgraph-read ")) +
-          theme.fg("muted", args.path),
+        theme.fg("toolTitle", theme.bold("docgraph_read ")) +
+          theme.fg("muted", `${args.path}${suffix}`),
         0,
         0,
       );
     },
 
     renderResult(result, _opts, theme) {
-      const text = contentText(result.content?.[0]);
-      const firstLine = text.split("\n")[0] ?? "";
-      return new Text(
-        theme.fg("muted", firstLine),
-        0,
-        0,
-      );
+      return new Text(theme.fg("muted", contentText(result.content?.[0]).split("\n")[0] ?? ""), 0, 0);
     },
   });
 }

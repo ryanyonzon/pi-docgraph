@@ -1,15 +1,15 @@
 /**
- * Shared test utilities for the pi-docgraph unit test suite.
- *
- * - Temp-repo filesystem helpers (isolated, cleaned up by the caller).
- * - A capturing `ExtensionAPI` mock so tool/command/event registrations can be
- *   inspected and their handlers executed against a minimal `ExtensionContext`.
- * - Small factories for tickets, session entries, tool results, and themes.
- *
- * These are deliberately not a `.test.ts` file so the test runner treats this
- * as a module, not a suite.
+ * Shared test helpers: temp repos, capturing ExtensionAPI mock, minimal
+ * ExtensionContext, tool execution and rendering helpers, and a realistic
+ * TypeScript fixture repository.
  */
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
@@ -24,24 +24,17 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
-import type { DocgraphState, Ticket } from "../src/types.ts";
-
 export type MockedTool = ToolDefinition<any, any, any>;
 export type ToolResult = AgentToolResult<any>;
 
-// ── Temp repository helpers ───────────────────────────────────────────
-
-/** Create an isolated scratch directory to act as a repo root. */
 export function makeTempRepo(): string {
   return mkdtempSync(join(tmpdir(), "docgraph-test-"));
 }
 
-/** Recursively remove a scratch directory. Safe to call on any path. */
 export function cleanupTemp(cwd: string): void {
   rmSync(cwd, { recursive: true, force: true });
 }
 
-/** Write a set of files under `cwd`, creating parent directories as needed. */
 export function writeFiles(cwd: string, files: Record<string, string>): void {
   for (const [rel, content] of Object.entries(files)) {
     const full = join(cwd, rel);
@@ -50,7 +43,6 @@ export function writeFiles(cwd: string, files: Record<string, string>): void {
   }
 }
 
-/** Read a file under `cwd`, returning null when it does not exist. */
 export function readRepoFile(cwd: string, rel: string): string | null {
   try {
     return readFileSync(join(cwd, rel), "utf-8");
@@ -59,15 +51,12 @@ export function readRepoFile(cwd: string, rel: string): string | null {
   }
 }
 
-// ── Mock ExtensionAPI capture ─────────────────────────────────────────
+// ── Mock ExtensionAPI ─────────────────────────────────────────────────
 
 export interface CapturedCommand {
   name: string;
   description: string;
-  handler: (
-    args: Record<string, unknown>,
-    ctx: ExtensionContext,
-  ) => Promise<void> | void;
+  handler: (args: string, ctx: ExtensionContext) => Promise<void> | void;
 }
 
 export interface CapturedEvent {
@@ -82,15 +71,10 @@ export interface MockPiResult {
   events: CapturedEvent[];
 }
 
-/**
- * Build a capturing `ExtensionAPI`. Every tool/command/event registration is
- * recorded so tests can inspect metadata and invoke handlers directly.
- */
 export function mockPi(): MockPiResult {
   const tools: MockedTool[] = [];
   const commands: CapturedCommand[] = [];
   const events: CapturedEvent[] = [];
-
   const pi = {
     registerTool: (tool: MockedTool) => {
       tools.push(tool);
@@ -105,11 +89,9 @@ export function mockPi(): MockPiResult {
       events.push({ event, handler });
     },
   } as unknown as ExtensionAPI;
-
   return { pi, tools, commands, events };
 }
 
-/** Run a tool's `registerX` factory and return the single captured definition. */
 export function captureTool(registerFn: (pi: ExtensionAPI) => void): MockedTool {
   const { pi, tools } = mockPi();
   registerFn(pi);
@@ -119,50 +101,17 @@ export function captureTool(registerFn: (pi: ExtensionAPI) => void): MockedTool 
 
 // ── Mock ExtensionContext ─────────────────────────────────────────────
 
+export interface MakeCtxOptions {
+  cwd: string;
+  entries?: SessionEntry[];
+}
+
 export interface MockCtxResult {
   ctx: ExtensionContext;
-  /** Every `ui.notify(message, type)` call, in order. */
   notifyCalls: Array<{ message: string; type: string | undefined }>;
-  /** Every `ui.setStatus(key, text)` call, in order. */
   statusCalls: Array<{ key: string; text: string | undefined }>;
 }
 
-export interface MakeCtxOptions {
-  cwd: string;
-  /**
-   * Session branch entries returned by `sessionManager.getBranch()`.
-   * When omitted and `state` is given, a single docgraph_init tool-result entry
-   * carrying that state is synthesized.
-   */
-  entries?: SessionEntry[];
-  /** Persisted docgraph state; synthesized into a branch entry when given. */
-  state?: DocgraphState;
-}
-
-/** Build a `SessionEntry` for a tool-result message carrying docgraph state. */
-export function resultStateEntry(
-  toolName: string,
-  state: DocgraphState,
-  action = "tool",
-): SessionEntry {
-  return {
-    type: "message",
-    id: `msg-${Math.random().toString(36).slice(2)}`,
-    parentId: null,
-    timestamp: new Date().toISOString(),
-    message: {
-      role: "toolResult",
-      toolCallId: `call-${Math.random().toString(36).slice(2)}`,
-      toolName,
-      content: [{ type: "text", text: "ok" }],
-      details: { action, state },
-      isError: false,
-      timestamp: Date.now(),
-    },
-  } as unknown as SessionEntry;
-}
-
-/** Build a minimal `ExtensionContext` with recording UI and a fake branch. */
 export function makeCtx(opts: MakeCtxOptions): MockCtxResult {
   const notifyCalls: Array<{ message: string; type: string | undefined }> = [];
   const statusCalls: Array<{ key: string; text: string | undefined }> = [];
@@ -176,22 +125,16 @@ export function makeCtx(opts: MakeCtxOptions): MockCtxResult {
     },
   } as unknown as ExtensionUIContext;
 
-  const entries =
-    opts.entries ??
-    (opts.state ? [resultStateEntry("docgraph_init", opts.state, "init")] : []);
-
   const sessionManager = {
-    getBranch: () => entries,
+    getBranch: () => opts.entries ?? [],
   } as unknown as { getBranch: () => SessionEntry[] };
 
   const ctx = { cwd: opts.cwd, ui, sessionManager } as unknown as ExtensionContext;
-
   return { ctx, notifyCalls, statusCalls };
 }
 
 // ── Tool execution helpers ────────────────────────────────────────────
 
-/** Invoke a captured tool definition's `execute` with inert call plumbing. */
 export function runTool(
   tool: MockedTool,
   params: Record<string, unknown>,
@@ -200,40 +143,16 @@ export function runTool(
   return tool.execute("test-call-id", params, undefined, undefined, ctx);
 }
 
-/** Extract the first text content item from a tool result. */
 export function toolText(result: ToolResult): string {
   const item = result.content?.[0];
   return item?.type === "text" ? (item as { type: "text"; text: string }).text : "";
 }
 
-/** Render a TUI component created by `renderCall`/`renderResult` to plain text. */
 export function componentText(component: unknown): string {
-  // Call render as a method so Text.render keeps its `this` binding.
-  const lines = (component as { render: (width: number) => string[] }).render.call(
-    component,
-    200,
-  );
-  return lines
-    .map((line) => line.trim())
-    .join("\n")
-    .trim();
+  const lines = (component as { render: (width: number) => string[] }).render.call(component, 200);
+  return lines.map((line) => line.trim()).join("\n").trim();
 }
 
-/** Render a tool's `renderCall` with a stub theme and context. */
-export function renderCall(tool: MockedTool, args: Record<string, unknown>): unknown {
-  return tool.renderCall!(args as never, stubTheme(), undefined as never);
-}
-
-/** Render a tool's `renderResult` with a stub theme and context. */
-export function renderResult(
-  tool: MockedTool,
-  result: ToolResult,
-  options: unknown = {},
-): unknown {
-  return tool.renderResult!(result, options as never, stubTheme(), undefined as never);
-}
-
-/** Minimal theme stub that passes strings through untouched. */
 export function stubTheme(): Theme {
   return {
     fg: (_color: string, text: string) => text,
@@ -244,26 +163,173 @@ export function stubTheme(): Theme {
   } as unknown as Theme;
 }
 
-// ── Fixtures ──────────────────────────────────────────────────────────
-
-export function sampleTicket(overrides: Partial<Ticket> = {}): Ticket {
-  return {
-    id: "001",
-    title: "Add dark mode",
-    status: "backlog",
-    priority: "P2",
-    dependencies: [],
-    context: "",
-    acceptanceCriteria: [],
-    definitionOfDone: [],
-    implementationNotes: [],
-    relatedDocs: [],
-    relatedFiles: [],
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    ...overrides,
-  };
+export function renderCall(tool: MockedTool, args: Record<string, unknown>): unknown {
+  return tool.renderCall!(args as never, stubTheme(), undefined as never);
 }
 
-export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-export const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+export function renderResult(
+  tool: MockedTool,
+  result: ToolResult,
+  options: unknown = {},
+): unknown {
+  return tool.renderResult!(result, options as never, stubTheme(), undefined as never);
+}
+
+// ── Fixture repository ────────────────────────────────────────────────
+
+/** Write a small TypeScript auth fixture with docs, tests, routes and env refs. */
+export function writeAuthFixture(cwd: string): void {
+  writeFiles(cwd, {
+    "package.json": JSON.stringify(
+      {
+        name: "auth-fixture",
+        version: "1.0.0",
+        description: "Authentication service fixture",
+        scripts: {
+          test: "vitest",
+          dev: "tsx src/index.ts",
+          build: "tsc",
+        },
+        dependencies: { express: "^4.0.0", zod: "^3.0.0", react: "^18.0.0" },
+        devDependencies: { typescript: "^5.0.0", vitest: "^1.0.0" },
+      },
+      null,
+      2,
+    ),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }, null, 2),
+    "src/index.ts": `import express from "express";
+import { authRouter } from "./auth/routes.js";
+
+export function createApp() {
+  const app = express();
+  app.use("/auth", authRouter);
+  return app;
+}
+
+export const PORT = process.env.PORT;
+`,
+    "src/auth/routes.ts": `import express from "express";
+import { AuthService } from "./auth.service.js";
+
+export const authRouter = express.Router();
+const service = new AuthService();
+
+authRouter.post("/auth/login", (req, res) => {
+  res.json(service.login(req.body));
+});
+
+export const SESSION_SECRET = process.env.SESSION_SECRET;
+export default authRouter;
+`,
+    "src/auth/auth.service.ts": `import { createHash } from "node:crypto";
+
+export class AuthService {
+  login(input: { email: string }) {
+    return { token: this.sign(input.email) };
+  }
+  sign(value: string) {
+    return createHash("sha256").update(value + process.env.JWT_SECRET).digest("hex");
+  }
+}
+
+export function hashPassword(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+`,
+    "src/auth/auth.controller.ts": `import { AuthService } from "./auth.service.js";
+import type { Request, Response } from "express";
+
+export class AuthController {
+  constructor(private service: AuthService) {}
+  async login(req: Request, res: Response) {
+    res.json(this.service.login(req.body));
+  }
+}
+`,
+    "src/auth/auth.service.test.ts": `import { hashPassword } from "./auth.service.js";
+
+export function testHashPassword() {
+  return hashPassword("x").length === 64;
+}
+`,
+    "src/models/user.ts": `import { z } from "zod";
+
+export interface User {
+  id: string;
+  email: string;
+}
+
+export const UserSchema = z.object({
+  id: z.string(),
+  email: z.string().email(),
+});
+`,
+    ".env": "JWT_SECRET=super-secret-value-do-not-index\nSESSION_SECRET=another-secret\n",
+    ".gitignore": "dist/\nignored/\n",
+    "ignored/secret-plan.ts": `export const ignoredThing = process.env.IGNORED_VAR;\n`,
+    "README.md": `# Auth Fixture
+
+> **Purpose:** Human entry point.
+>
+> **Audience:** Human
+>
+> **Source of Truth:** Codebase (implementation is authoritative)
+>
+> **Last Updated:** 2026-01-01
+>
+> **Depends On:** None
+>
+> **Referenced By:** [AGENTS.md](AGENTS.md)
+
+Human onboarding for auth fixture.
+`,
+    "AGENTS.md": `# AGENTS.md
+
+> **Purpose:** AI entry point.
+>
+> **Audience:** AI
+>
+> **Source of Truth:** Codebase (implementation is authoritative)
+>
+> **Last Updated:** 2026-01-01
+>
+> **Depends On:** None
+>
+> **Referenced By:** [README.md](README.md)
+
+AI entry point. See [overview](docs/OVERVIEW.md).
+`,
+    "docs/OVERVIEW.md": `# Auth Overview
+
+> **Purpose:** Explain authentication implementation.
+>
+> **Audience:** Both
+>
+> **Source of Truth:** Codebase (implementation is authoritative)
+>
+> **Last Updated:** 2026-01-01
+>
+> **Depends On:** [AGENTS.md](../AGENTS.md)
+>
+> **Referenced By:** [README.md](../README.md)
+>
+> **Sources:** src/auth/, src/models/user.ts, src/auth/auth.service.ts#AuthService
+
+## Authentication
+
+Authentication routes live in \`src/auth/routes.ts\` and delegate to the AuthService.
+
+- POST /auth/login
+- Token signing uses JWT_SECRET from environment
+
+## Data Models
+
+User records are defined in \`src/models/user.ts\`.
+
+## Related Documentation
+
+- [AGENTS.md](../AGENTS.md)
+- [README.md](../README.md)
+`,
+  });
+}

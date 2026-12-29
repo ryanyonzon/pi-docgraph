@@ -1,0 +1,301 @@
+import { isSecretPath } from "./security.js";
+import { getGitChangedFiles, getGitDiffSince, type ChangedFile, type ChangeStatus } from "./git.js";
+import type { DocumentRecord, Manifest, ProjectIndex } from "./types.js";
+
+export interface DocumentAttention {
+  path: string;
+  state: DocumentRecord["verification"]["state"];
+  reasons: string[];
+  issues: string[];
+}
+
+export interface StatusReport {
+  generatedAt: string;
+  initialized: boolean;
+  documents: {
+    total: number;
+    verified: number;
+    needsReview: number;
+    unverified: number;
+    invalid: number;
+  };
+  sourceRefs: {
+    total: number;
+    valid: number;
+    missing: number;
+  };
+  brokenLinks: number;
+  changedFiles: ChangedFile[];
+  index: {
+    files: number;
+    sourceFiles: number;
+    testFiles: number;
+    symbols: number;
+    routes: number;
+    parsedFiles: number;
+    reusedFiles: number;
+    durationMs: number;
+  };
+  needsAttention: DocumentAttention[];
+}
+
+function isSourceLike(path: string): boolean {
+  const p = path.replace(/\\/g, "/");
+  if (p.startsWith(".docgraph/")) return false;
+  if (/\.(md|mdx)$/i.test(p)) return false;
+  if (isSecretPath(p)) return false;
+  return true;
+}
+
+export function collectChangedFiles(
+  root: string,
+  oldIndex: ProjectIndex | null,
+  newIndex: ProjectIndex,
+  baselineRevision: string | null,
+): ChangedFile[] {
+  const changes = new Map<string, ChangedFile>();
+  const oldFiles = oldIndex?.files ?? {};
+  const newFiles = newIndex.files;
+
+  const addedByHash = new Map<string, string>();
+  for (const [p, entry] of Object.entries(newFiles)) {
+    if (!oldFiles[p]) addedByHash.set(entry.hash, p);
+  }
+  const consumedAdded = new Set<string>();
+
+  for (const [p, oldEntry] of Object.entries(oldFiles)) {
+    const next = newFiles[p];
+    if (!next) {
+      const renamedTo = addedByHash.get(oldEntry.hash);
+      if (renamedTo && !consumedAdded.has(renamedTo)) {
+        consumedAdded.add(renamedTo);
+        changes.set(renamedTo, { path: renamedTo, status: "renamed", oldPath: p });
+      } else {
+        changes.set(p, { path: p, status: "deleted" });
+      }
+    } else if (next.hash !== oldEntry.hash) {
+      changes.set(p, { path: p, status: "modified" });
+    }
+  }
+  for (const p of Object.keys(newFiles)) {
+    if (!oldFiles[p] && !consumedAdded.has(p)) {
+      changes.set(p, { path: p, status: "added" });
+    }
+  }
+
+  const addGit = (gitChange: ChangedFile) => {
+    if (!isSourceLike(gitChange.path)) return;
+    const existing = changes.get(gitChange.path);
+    if (existing && existing.status === "renamed" && gitChange.status !== "renamed") return;
+    if (gitChange.status === "renamed") {
+      changes.set(gitChange.path, gitChange);
+      return;
+    }
+    if (!existing) changes.set(gitChange.path, gitChange);
+    else if (existing.status !== "renamed") changes.set(gitChange.path, gitChange);
+  };
+
+  for (const change of getGitChangedFiles(root)) addGit(change);
+  if (baselineRevision) {
+    for (const change of getGitDiffSince(root, baselineRevision)) addGit(change);
+  }
+
+  const statusOrder: Record<ChangeStatus, number> = {
+    renamed: 0,
+    deleted: 1,
+    added: 2,
+    modified: 3,
+  };
+  return [...changes.values()].sort(
+    (a, b) =>
+      statusOrder[a.status] - statusOrder[b.status] || a.path.localeCompare(b.path),
+  );
+}
+
+export function documentReasons(doc: DocumentRecord, index: ProjectIndex): string[] {
+  const reasons: string[] = [];
+  const issues = doc.structural.issues.map((i) => i.message);
+  reasons.push(...issues);
+
+  if (doc.verification.reviewedAt) {
+    if (doc.verification.reviewedDocHash && doc.verification.reviewedDocHash !== doc.hash) {
+      reasons.push("document changed since review");
+    }
+    const reviewed = doc.verification.reviewedSources ?? {};
+    const currentSet = new Set(doc.sources);
+    for (const [sourcePath, hash] of Object.entries(reviewed)) {
+      const currentHash = index.files[sourcePath]?.hash;
+      if (!currentHash) reasons.push(`${sourcePath} removed`);
+      else if (currentHash !== hash) reasons.push(`${sourcePath} changed`);
+      if (!currentSet.has(sourcePath)) reasons.push(`${sourcePath} no longer referenced`);
+    }
+    for (const sourcePath of doc.sources) {
+      if (!(sourcePath in reviewed)) reasons.push(`${sourcePath} added to references`);
+    }
+  } else if (doc.structural.valid) {
+    reasons.push("not reviewed");
+  }
+
+  return [...new Set(reasons)];
+}
+
+export function buildStatusReport(
+  manifest: Manifest,
+  index: ProjectIndex,
+  changedFiles: ChangedFile[],
+  opts: { initialized?: boolean } = {},
+): StatusReport {
+  const docs = Object.values(manifest.documents);
+  const count = (state: DocumentRecord["verification"]["state"]) =>
+    docs.filter((d) => d.verification.state === state).length;
+
+  let totalRefs = 0;
+  let missingRefs = 0;
+  let brokenLinks = 0;
+  for (const doc of docs) {
+    totalRefs += doc.refs.length;
+    for (const issue of doc.structural.issues) {
+      if (issue.kind === "broken-link") brokenLinks++;
+      else missingRefs++;
+    }
+  }
+
+  const needsAttention: DocumentAttention[] = docs
+    .filter((d) => d.verification.state !== "verified")
+    .map((d) => ({
+      path: d.path,
+      state: d.verification.state,
+      reasons: documentReasons(d, index),
+      issues: d.structural.issues.map((i) => i.message),
+    }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+
+  return {
+    generatedAt: new Date().toISOString(),
+    initialized: opts.initialized !== false,
+    documents: {
+      total: docs.length,
+      verified: count("verified"),
+      needsReview: count("needs-review"),
+      unverified: count("unverified"),
+      invalid: count("invalid"),
+    },
+    sourceRefs: {
+      total: totalRefs,
+      valid: Math.max(0, totalRefs - missingRefs),
+      missing: missingRefs,
+    },
+    brokenLinks,
+    changedFiles,
+    index: {
+      files: index.stats.files,
+      sourceFiles: index.stats.sourceFiles,
+      testFiles: index.stats.testFiles,
+      symbols: index.stats.symbols,
+      routes: index.routes.length,
+      parsedFiles: index.stats.parsedFiles,
+      reusedFiles: index.stats.reusedFiles,
+      durationMs: index.stats.durationMs,
+    },
+    needsAttention,
+  };
+}
+
+export function formatStatusReport(report: StatusReport): string {
+  const lines: string[] = [];
+  lines.push("DOCGRAPH STATUS", "");
+  if (!report.initialized) lines.push("Not initialized. Run docgraph_init.", "");
+  lines.push(`Documents: ${report.documents.total}`);
+  lines.push(`Verified: ${report.documents.verified}`);
+  lines.push(`Needs review: ${report.documents.needsReview}`);
+  lines.push(`Unverified: ${report.documents.unverified}`);
+  lines.push(`Invalid: ${report.documents.invalid}`);
+  lines.push("");
+  lines.push(`Source references: ${report.sourceRefs.total}`);
+  lines.push(`Valid: ${report.sourceRefs.valid}`);
+  lines.push(`Missing: ${report.sourceRefs.missing}`);
+  lines.push("");
+  lines.push(`Broken links: ${report.brokenLinks}`);
+  lines.push(`Changed source files: ${report.changedFiles.length}`);
+  lines.push(
+    report.initialized
+      ? `Index: ok (${report.index.files} files, ${report.index.symbols} symbols, ${report.index.routes} routes)`
+      : "Index: not initialized (run docgraph_init)",
+  );
+
+  if (report.needsAttention.length > 0) {
+    lines.push("", "Needs attention:");
+    for (const doc of report.needsAttention.slice(0, 20)) {
+      lines.push(`  ${doc.path} [${doc.state}]`);
+      for (const reason of doc.reasons.slice(0, 5)) lines.push(`  - ${reason}`);
+    }
+    if (report.needsAttention.length > 20) {
+      lines.push(`  ... ${report.needsAttention.length - 20} more document(s)`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function formatSyncReport(
+  report: StatusReport,
+  action: "sync" | "index" = "sync",
+): string {
+  const lines: string[] = [];
+  if (action === "index") {
+    lines.push("INDEXED");
+    lines.push(
+      `Files: ${report.index.files} (${report.index.parsedFiles} parsed, ${report.index.reusedFiles} cached)`,
+    );
+    lines.push(
+      `Symbols: ${report.index.symbols} · Routes: ${report.index.routes} · Tests: ${report.index.testFiles}`,
+    );
+    lines.push(
+      `Documents: ${report.documents.total} (${report.documents.needsReview} need review, ${report.documents.unverified} unverified, ${report.documents.invalid} invalid)`,
+    );
+    return lines.join("\n");
+  }
+
+  lines.push("SYNCED");
+  lines.push(
+    `Index: ${report.index.files} files (${report.index.parsedFiles} parsed, ${report.index.reusedFiles} cached), ${report.index.symbols} symbols, ${report.index.routes} routes`,
+  );
+  lines.push(
+    `Documents: ${report.documents.total} total, ${report.documents.verified} verified, ${report.documents.needsReview} need review, ${report.documents.unverified} unverified, ${report.documents.invalid} invalid`,
+  );
+
+  if (report.changedFiles.length > 0) {
+    lines.push("", "Changed source files:");
+    for (const change of report.changedFiles.slice(0, 30)) {
+      const label =
+        change.status === "renamed" && change.oldPath
+          ? `R ${change.oldPath} -> ${change.path}`
+          : `${change.status[0]!.toUpperCase()} ${change.path}`;
+      lines.push(`  ${label}`);
+    }
+    if (report.changedFiles.length > 30) {
+      lines.push(`  ... ${report.changedFiles.length - 30} more`);
+    }
+  }
+
+  if (report.needsAttention.length > 0) {
+    lines.push("", "Needs attention:");
+    for (const doc of report.needsAttention.slice(0, 15)) {
+      lines.push(`  ${doc.path} [${doc.state}]`);
+      for (const reason of doc.reasons.slice(0, 4)) lines.push(`  - ${reason}`);
+    }
+    if (report.needsAttention.length > 15) {
+      lines.push(`  ... ${report.needsAttention.length - 15} more document(s)`);
+    }
+  }
+
+  const needsReview = report.needsAttention.filter((d) => d.state !== "verified");
+  if (needsReview.length > 0) {
+    const names = needsReview.slice(0, 3).map((d) => `"${d.path}"`).join(", ");
+    lines.push(
+      "",
+      `Review docs, then record: docgraph_sync action="review" documents=[${names}]`,
+    );
+  }
+  return lines.join("\n");
+}

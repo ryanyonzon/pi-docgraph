@@ -1,0 +1,82 @@
+# Project Overview
+
+> **Purpose:** Code-grounded architecture overview of pi-docgraph: discovery, indexing, documentation validation, retrieval, security, and integration.
+>
+> **Audience:** Both
+>
+> **Source of Truth:** Codebase (implementation is authoritative)
+>
+> **Last Updated:** 2026-12-29
+>
+> **Depends On:** [AGENTS.md](../AGENTS.md)
+>
+> **Referenced By:** [README.md](../README.md), [AGENTS.md](../AGENTS.md)
+>
+> **Sources:** src/, package.json
+
+## Overview
+
+`@ryanyonzon/pi-docgraph` is a Pi extension and CLI. Pi integration registers four tools (`docgraph_init`, `docgraph_context`, `docgraph_read`, `docgraph_sync`), four slash commands, and two lifecycle handlers in `src/index.ts`. The same services drive `src/cli.ts` (`init`, `index`, `sync`, `status`).
+
+Core invariant: code is the source of truth. Documentation is associated with source paths/symbols, fingerprinted, and only marked `verified` by explicit agent attestation.
+
+## Data flow
+
+1. **Discovery** (`src/scan.ts`, `src/indexer.ts`, `src/languages/`) walks the repository respecting `.gitignore`, config exclusions, secret/binary/lockfile filters, and skips symlinks.
+2. **Indexing** writes `.docgraph/index.json`: project/workspace metadata, stack, commands, directories, entry points, important files, per-file hashes/symbols/imports/exports/routes/env names/models, internal dependencies, aggregated routes/models/env vars, tests and test targets. Unchanged files are reused by fingerprint; renamed files can reuse parsed analysis by hash.
+3. **Documentation analysis** (`src/markdown.ts`, `src/documents.ts`) parses metadata, headings, links, and source references (`Sources` metadata, Markdown links to source files, inline code path mentions; directories expand to indexed files). `.docgraph/manifest.json` stores document hashes, headings, refs/sources, structural issues, verification attestation, reviewed source hashes, and revision.
+4. **Sync/health** (`src/sync.ts`, `src/health.ts`, `src/git.ts`) refreshes index/docs, combines index fingerprint diffs with git status/diff changes since the manifest revision, validates refs/links, and computes states: `verified`, `needs-review`, `unverified`, `invalid`.
+5. **Retrieval** (`src/context.ts`, `src/read.ts`) serves deterministic ranked context and progressive documentation reads within configured token budgets.
+6. **Integration** (`src/tools/`, `src/commands/`, `src/events/`, `src/cli.ts`) exposes the services to Pi and the shell; `src/metrics.ts` and `src/benchmark.ts` measure retrieval overhead.
+
+## Discovery and index
+
+`src/languages/index.ts` provides an extensible adapter registry. The TypeScript adapter (`src/languages/typescript.ts`) uses the TypeScript compiler AST for symbols (functions, classes/methods, interfaces, types, enums, consts, components), imports/exports, Express/Fastify/Hono-style route calls, Nest decorators, Next.js file routes, env var names (`process.env.*`, `import.meta.env.*`, `Deno.env.get`), and model/validation names. Unsupported languages get file-level language/size/hash discovery only.
+
+Project metadata comes from `package.json` files (root + workspace packages), lockfiles for package manager detection, dependency names for framework detection, scripts for commands, and convention/package fields for entry points. Secrets are excluded by path; only env variable names are stored.
+
+## Documentation sync and verification
+
+Explicit source references come from the `Sources:` metadata field; links and inline code paths are discovered automatically. `docs` headers list `Sources` and `Depends On`/`Referenced By` links.
+
+Structural validation is deterministic: referenced files exist inside the repository, symbols exist in indexed files, internal Markdown links and heading anchors resolve. `invalid` means structural issues exist. Semantic verification is never inferred: `docgraph_sync` preserves existing attestations and marks `unverified` or `needs-review`; only `action: "review"` records `reviewedAt`, `reviewedRevision`, `reviewedBy: "agent"`, `reviewedDocHash`, and `reviewedSources` hashes for the current index.
+
+`src/health.ts` formats status: document counts by state, source references total/valid/missing, broken links, changed source files, index summary, and per-document reasons such as `src/x.ts changed`, `removed`, `document changed since review`, or missing refs.
+
+## Context retrieval
+
+`buildContext` (`src/context.ts`) tokenizes the query (stopword/camelCase aware) and scores indexed files/symbols/routes/models/env vars and manifest documents. Signals include exact/stem file/symbol matches, path/module matches, route/model/env matches, documentation heading matches, source-reference overlap (explicit vs inferred labelled), tests linked to matched files, and a small boost for git-changed files. No embeddings or LLM calls.
+
+Output is compact sections: entry points, relevant files, components with `file:line`, related documentation with heading anchor and live state `(explicit|inferred)` plus a short reason, relevant tests, routes, models, configuration names. Budgets come from `.docgraph/config.json` (`context.defaultBudget`, `context.maximumBudget`) and are clamped; lower-ranked items are trimmed and an omission count plus recovery hints (`docgraph_read`, Pi `read`) is reported.
+
+## Progressive documentation reading
+
+`readDocument` (`src/read.ts`) supports:
+
+- `headings` (structure/slugs, budget-trimmed with recovery hint)
+- `summary` (metadata/state/outline, no body)
+- `section` (exact section including subsections; over-budget sections are returned in full with a note to preserve technical accuracy)
+- `relevant` (sections ranked by query; trimmed/fitted with explicit omission and `section`/`full` recovery)
+- `full` (exact byte-for-byte original document)
+
+Reads reject non-documentation paths, secrets, and traversal. Verification state is recomputed live from the current index and manifest attestation.
+
+## Security and filesystem safety
+
+`src/security.ts` resolves repo-relative paths with lexical containment and nearest-existing-ancestor `realpath` checks to reject symlink escapes. Safe writes allow only `.docgraph/*` (with `generatedOnly`) or approved doc locations (`README.md`, `AGENTS.md`, `docs/**/*.md`); `noOverwrite` protects existing user docs; existing symlink targets are rejected. `isSecretPath` excludes `.env*` (except examples), keys/certificates, credential files, `.ssh`/`.aws`/`.gnupg`/`.kube`. Indexing never writes source files.
+
+## CLI, tools, events, and metrics
+
+- `src/cli.ts`: `init` (idempotent scaffold/index/manifest), `index` (refresh index + manifest), `sync` (`--dry-run`, `--path`, `--review`, `--json`), `status` (`--json`).
+- Tools (`src/tools/definitions.ts` holds shared schemas/descriptions) validate initialized state, return concise text, record metrics, and render compact TUI lines.
+- Events (`src/events/index.ts`, `src/events/injection.ts`): `session_start` sets a short status; `before_agent_start` appends a minimal constant injection (source-of-truth reminder + tool usage), never full docs/index.
+- `src/metrics.ts` records bounded events in `.docgraph/metrics.json` with estimated tokens, latency, cache counts, repeated/recovery read detection, and context injection size. `src/benchmark.ts` / `npm run benchmark` reports estimated retrieval overhead (tool descriptions, injection, full-docs baseline vs progressive/context retrieval) using `ceil(chars/4)` estimates, clearly labelled as estimates.
+
+## Testing
+
+`test/` covers security/path/symlink/secret handling, markdown parsing/link validation, discovery/indexing/incremental cache/unsupported languages, sync verification states/structural vs semantic/review/changes/deletions/renames/git, context ranking/budgets/status, progressive read modes/recovery/errors, init idempotency/protected docs/minimal template, tool/command/event Pi integration, CLI behavior, and metrics/benchmark. Commands: `npm test`, `npm run check`, `npm run test:types`, `npm run build`.
+
+## Related Documentation
+
+- [AGENTS.md](../AGENTS.md) — AI agent conventions and usage
+- [README.md](../README.md) — human entry point

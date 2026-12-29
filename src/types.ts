@@ -1,86 +1,192 @@
-// ── Document definitions ──────────────────────────────────────────────
+// ── Version constants ─────────────────────────────────────────────────
 
-/** Canonical document names managed by docgraph */
-export const DOC_NAMES = [
-  "README.md",
-  "AGENTS.md",
-  "docs/SPEC.md",
-  "docs/ARCHITECTURE.md",
-  "docs/API.md",
-  "docs/DESIGN.md",
-  "docs/ROADMAP.md",
-  "docs/BACKLOG.md",
-] as const;
+export const SCHEMA_VERSION = 2;
+export const INDEX_VERSION = 2;
+export const MANIFEST_VERSION = 2;
+export const CONFIG_VERSION = 1;
+export const METRICS_VERSION = 1;
 
-export type DocName = (typeof DOC_NAMES)[number];
+// ── Documentation ─────────────────────────────────────────────────────
 
-/** Metadata block present at the top of every managed document */
+export type DocAudience = "Human" | "AI" | "Both";
+
 export interface DocMetadata {
   purpose: string;
-  audience: "Human" | "AI" | "Both";
+  audience: DocAudience;
   sourceOfTruth: string;
   lastUpdated: string;
   dependsOn: string[];
   referencedBy: string[];
+  /** Explicit repo-root-relative source paths (optionally `path#Symbol`). */
+  sources: string[];
 }
 
-/** Parsed document with its metadata and body */
-export interface DocEntry {
-  path: DocName;
-  metadata: DocMetadata;
-  body: string;
-}
-
-// ── Ticket definitions ─────────────────────────────────────────────────
-
-export type TicketStatus = "backlog" | "ready" | "in-progress" | "review" | "done" | "blocked";
-
-export type TicketPriority = "P0" | "P1" | "P2" | "P3";
-
-export interface Ticket {
-  id: string;
-  title: string;
-  status: TicketStatus;
-  priority: TicketPriority;
-  estimate?: string;
-  dependencies: string[];
-  context: string;
-  /** Original context/requirements are preserved when the ticket is updated. */
-  acceptanceCriteria: ChecklistItem[];
-  definitionOfDone: ChecklistItem[];
-  /** Dated, append-only completion notes added when a ticket is marked done. */
-  implementationNotes: string[];
-  relatedDocs: string[];
-  relatedFiles: string[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-/**
- * A single checklist entry under `## Acceptance Criteria` or `## Definition of
- * Done`. The checkbox state and any verification comment are preserved across
- * parse/serialize round-trips so an implemented ticket is never clobbered back
- * to `- [ ]` and comments never end up stranded on their own line.
- */
-export interface ChecklistItem {
-  /** Criterion text, without the checkbox marker or verification comment. */
+export interface Heading {
+  level: number;
   text: string;
-  /** True when the box is marked checked (`[x]`). */
-  checked: boolean;
-  /**
-   * Optional inline HTML comment (e.g. `VERIFIED: ...` or
-   * `HUMAN VERIFICATION REQUIRED: ...`), rendered inline after the text so it
-   * survives any re-serialization.
-   */
-  comment: string;
+  slug: string;
+  line: number;
 }
 
-// ── Persisted state (stored in tool-result details) ───────────────────
+export type VerificationState =
+  | "verified"
+  | "needs-review"
+  | "invalid"
+  | "unverified";
+
+export interface SourceRef {
+  path: string;
+  symbol?: string;
+  kind: "explicit" | "link" | "mention";
+}
+
+export type StructuralIssueKind =
+  | "missing-file"
+  | "missing-symbol"
+  | "broken-link";
+
+export interface StructuralIssue {
+  kind: StructuralIssueKind;
+  target: string;
+  message: string;
+}
+
+export interface DocumentVerification {
+  state: VerificationState;
+  reviewedAt: string | null;
+  reviewedRevision: string | null;
+  reviewedBy: "agent" | null;
+  reviewedDocHash: string | null;
+  /** Source path -> SHA-256 at the time of the explicit review. */
+  reviewedSources: Record<string, string> | null;
+  note?: string;
+}
+
+export interface DocumentRecord {
+  path: string;
+  title: string;
+  hash: string;
+  headings: Heading[];
+  metadata: DocMetadata;
+  refs: SourceRef[];
+  /** Resolved indexed source files associated with this document. */
+  sources: string[];
+  verification: DocumentVerification;
+  structural: {
+    valid: boolean;
+    issues: StructuralIssue[];
+    checkedAt: string | null;
+  };
+}
+
+export interface Manifest {
+  version: number;
+  generatedAt: string;
+  /** Git revision at the last sync/index, used for change detection. */
+  revision: string | null;
+  documents: Record<string, DocumentRecord>;
+}
+
+// ── Configuration ─────────────────────────────────────────────────────
+
+export interface DocgraphConfig {
+  version: number;
+  context: {
+    defaultBudget: number;
+    maximumBudget: number;
+  };
+  /** Extra exclusion patterns (gitignore-style) applied to discovery. */
+  exclude: string[];
+}
+
+// ── Codebase index ────────────────────────────────────────────────────
+
+export type SymbolKind =
+  | "function"
+  | "class"
+  | "interface"
+  | "type"
+  | "enum"
+  | "const"
+  | "method"
+  | "component";
+
+export interface SymbolInfo {
+  name: string;
+  kind: SymbolKind;
+  line: number;
+  exported: boolean;
+}
+
+export interface RouteInfo {
+  method: string;
+  path: string;
+  line?: number;
+  framework?: string;
+}
+
+export interface IndexedFile {
+  path: string;
+  language: string;
+  hash: string;
+  size: number;
+  symbols: SymbolInfo[];
+  imports: string[];
+  exports: string[];
+  routes: RouteInfo[];
+  envVars: string[];
+  models: string[];
+  test: boolean;
+}
+
+export interface ProjectStack {
+  languages: Array<{ name: string; files: number }>;
+  frameworks: string[];
+  runtime: string | null;
+  packageManager: string | null;
+  dependencies: string[];
+  devDependencies: string[];
+  commands: Record<string, string>;
+  configFiles: string[];
+}
+
+export interface ProjectIndex {
+  version: number;
+  generatedAt: string;
+  project: {
+    name: string | null;
+    version: string | null;
+    description: string | null;
+    workspaces: string[];
+    packages: Array<{ path: string; name: string }>;
+  };
+  stack: ProjectStack;
+  directories: Array<{ path: string; files: number }>;
+  entryPoints: Array<{ path: string; kind: string }>;
+  importantFiles: string[];
+  files: Record<string, IndexedFile>;
+  dependencies: {
+    internal: Array<{ from: string; to: string }>;
+  };
+  routes: Array<RouteInfo & { file: string }>;
+  envVars: Record<string, string[]>;
+  models: Array<{ name: string; file: string }>;
+  tests: Array<{ file: string; target: string | null }>;
+  stats: {
+    files: number;
+    sourceFiles: number;
+    testFiles: number;
+    symbols: number;
+    parsedFiles: number;
+    reusedFiles: number;
+    durationMs: number;
+  };
+}
+
+// ── Tool plumbing ─────────────────────────────────────────────────────
 
 export interface DocgraphState {
-  /** Which documents currently exist in the repo */
   initialized: boolean;
-  /** Version of the docgraph schema for migrations */
   schemaVersion: number;
 }
 
@@ -88,61 +194,38 @@ export interface DocgraphToolDetails {
   action: string;
   state: DocgraphState;
   error?: string;
+  estimatedTokens?: number;
+  truncated?: boolean;
+  [key: string]: unknown;
 }
 
-// ── Tool parameter types ──────────────────────────────────────────────
+// ── Context retrieval ─────────────────────────────────────────────────
 
-export interface InitParams {
-  /** Whether to create scaffolding even on an existing project */
-  force?: boolean;
-  /** Optional project name override */
-  projectName?: string;
+export interface ContextMatch {
+  file: string;
+  score: number;
+  symbols: Array<{ name: string; kind: string; line: number; file: string }>;
+  routes: Array<{ method: string; path: string; file: string; line?: number }>;
+  envVars: string[];
+  models: Array<{ name: string; file: string }>;
+  tests: string[];
+  docs: Array<{
+    path: string;
+    heading?: string;
+    anchor?: string;
+    state: VerificationState;
+    reason?: string;
+    explicit: boolean;
+  }>;
 }
 
-export interface ReadDocParams {
-  path: string;
-}
-
-export interface SyncDocParams {
-  path: string;
-  /** If true, only validate, don't write changes */
-  dryRun?: boolean;
-}
-
-export interface UpdateDocParams {
-  path: string;
-  field:
-    | "purpose"
-    | "audience"
-    | "dependsOn"
-    | "referencedBy"
-    | "body";
-  value: string;
-}
-
-export interface CreateTicketParams {
-  title: string;
-  priority: TicketPriority;
-  estimate?: string;
-  dependencies?: string[];
-  context?: string;
-  acceptanceCriteria?: string[];
-  /** Additional Definition of Done items. The mandatory TDD checklist is always included by default. */
-  definitionOfDone?: string[];
-  relatedDocs?: string[];
-  relatedFiles?: string[];
-}
-
-export interface UpdateTicketParams {
-  id: string;
-  status?: TicketStatus;
-  priority?: TicketPriority;
-  title?: string;
-  context?: string;
-  /** Concise note appended to the Implementation Notes section (preserves existing context). */
-  implementationNote?: string;
-}
-
-export interface ListTicketsParams {
-  status?: TicketStatus;
+export interface ContextResult {
+  query: string;
+  topic: string;
+  budget: number;
+  estimatedTokens: number;
+  truncated: boolean;
+  omitted: number;
+  matches: ContextMatch[];
+  text: string;
 }

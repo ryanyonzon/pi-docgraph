@@ -1,162 +1,160 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 
-import type { SyncDocParams, DocgraphToolDetails } from "../types.js";
+import { formatStatusReport, formatSyncReport } from "../health.js";
+import { recordMetricSafe } from "../metrics.js";
 import {
-  readFileSafe,
-  writeFileSafe,
-  parseMetadata,
-  validateLinks,
   isInitialized,
-  contentText,
-} from "../utils.js";
-import { DOC_NAMES } from "../types.js";
+  reviewService,
+  statusService,
+  syncService,
+} from "../sync.js";
+import { SCHEMA_VERSION } from "../types.js";
+import { contentText } from "../utils.js";
+import { SYNC_TOOL } from "./definitions.js";
+
+interface SyncParams {
+  action?: "sync" | "review" | "status";
+  path?: string;
+  documents?: string[];
+  dryRun?: boolean;
+  json?: boolean;
+}
 
 export function registerDocgraphSync(pi: ExtensionAPI): void {
   pi.registerTool({
-    name: "docgraph_sync",
-    label: "Docgraph Sync",
-    description:
-      "Synchronize a documentation file with the codebase. Validates cross-references, updates metadata timestamps, and reports staleness. Use after making code changes.",
-    parameters: Type.Object({
-      path: Type.String({
-        description:
-          "Document path to sync, or 'all' to validate all managed documents",
-      }),
-      dryRun: Type.Optional(
-        Type.Boolean({ description: "If true, only validate without writing" }),
-      ),
-    }),
+    ...SYNC_TOOL,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const { path, dryRun } = params as SyncDocParams;
+      const started = Date.now();
+      const p = params as SyncParams;
+      const action = p.action ?? "sync";
 
-      if (!isInitialized(ctx)) {
+      if (action !== "status" && !isInitialized(ctx.cwd)) {
+        const text = "Not initialized. Run docgraph_init first.";
         return {
-          content: [
-            {
-              type: "text",
-              text: "Documentation not initialized. Run `docgraph_init` first.",
-            },
-          ],
+          content: [{ type: "text", text }],
           details: {
-            action: "sync",
+            action,
             error: "not_initialized",
-            state: { initialized: false, schemaVersion: 1 },
-          } as DocgraphToolDetails,
+            state: { initialized: false, schemaVersion: SCHEMA_VERSION },
+          },
         };
       }
 
-      const targets: string[] =
-        path === "all" ? [...DOC_NAMES] : [path];
-
-      const results: Array<{
-        path: string;
-        found: boolean;
-        linksBroken: string[];
-        updated: boolean;
-      }> = [];
-
-      for (const target of targets) {
-        const raw = readFileSafe(target, ctx.cwd);
-        if (raw === null) {
-          results.push({
-            path: target,
-            found: false,
-            linksBroken: [],
-            updated: false,
+      try {
+        if (action === "status") {
+          const snapshot = statusService(ctx.cwd);
+          const text = p.json
+            ? JSON.stringify(snapshot.report)
+            : formatStatusReport(snapshot.report);
+          recordMetricSafe(ctx.cwd, {
+            kind: "tool",
+            tool: SYNC_TOOL.name,
+            action: "status",
+            responseText: text,
+            latencyMs: Date.now() - started,
+            cacheHit: true,
           });
-          continue;
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              action: "status",
+              report: p.json ? undefined : snapshot.report,
+              state: { initialized: isInitialized(ctx.cwd), schemaVersion: SCHEMA_VERSION },
+            },
+          };
         }
 
-        const { broken } = validateLinks(raw, target, ctx.cwd);
-
-        // Update the Last Updated date in metadata
-        const today = new Date().toISOString().slice(0, 10);
-        const metadata = parseMetadata(raw, target);
-        let updated = false;
-
-        if (metadata.lastUpdated !== today && !dryRun) {
-          // Rewrite the metadata block with the new date
-          const lines = raw.split("\n");
-          const newLines: string[] = [];
-          let inMeta = false;
-
-          for (const line of lines) {
-            if (line.startsWith("> **Last Updated:**") && inMeta) {
-              newLines.push(`> **Last Updated:** ${today}`);
-              updated = true;
-              continue;
+        if (action === "review") {
+          const docs = p.documents ?? (p.path && p.path !== "all" ? [p.path] : []);
+          const result = reviewService(ctx.cwd, docs);
+          const lines: string[] = [];
+          for (const r of result.reviewed) {
+            lines.push(`Reviewed ${r.path} [${r.state}]`);
+            if (r.state === "invalid" && r.issueCount > 0) {
+              lines.push(`  ${r.issueCount} structural issue(s) remain; document is invalid.`);
             }
-            if (line.startsWith("> **")) inMeta = true;
-            if (inMeta && !line.startsWith(">")) inMeta = false;
-            newLines.push(line);
           }
-
-          writeFileSafe(target, newLines.join("\n"), ctx.cwd);
+          for (const m of result.missing) lines.push(`Not tracked: ${m}`);
+          if (lines.length === 0) lines.push("No documents reviewed.");
+          const text = p.json
+            ? JSON.stringify({
+                action: "review",
+                reviewed: result.reviewed,
+                missing: result.missing,
+                report: result.report,
+              })
+            : lines.join("\n");
+          recordMetricSafe(ctx.cwd, {
+            kind: "tool",
+            tool: SYNC_TOOL.name,
+            action: "review",
+            responseText: text,
+            latencyMs: Date.now() - started,
+            cacheHit: true,
+          });
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              action: "review",
+              reviewed: result.reviewed,
+              missing: result.missing,
+              state: { initialized: true, schemaVersion: SCHEMA_VERSION },
+            },
+          };
         }
 
-        results.push({
-          path: target,
-          found: true,
-          linksBroken: broken,
-          updated,
+        const snapshot = syncService(ctx.cwd, {
+          dryRun: p.dryRun,
+          path: p.path,
         });
-      }
-
-      const missing = results.filter((r) => !r.found);
-      const withBroken = results.filter((r) => r.linksBroken.length > 0);
-      const updatedCount = results.filter((r) => r.updated).length;
-
-      const lines: string[] = [];
-      lines.push(`Synced ${results.length} document(s).`);
-      if (updatedCount > 0) lines.push(`Updated Last Updated on ${updatedCount} file(s).`);
-      if (withBroken.length > 0) {
-        lines.push(`\nBroken cross-references found:`);
-        for (const r of withBroken) {
-          lines.push(`  ${r.path}: ${r.linksBroken.join(", ")}`);
-        }
-      }
-      if (missing.length > 0) {
-        lines.push(`\nMissing documents:`);
-        for (const r of missing) lines.push(`  ${r.path}`);
-      }
-      if (dryRun) lines.push("\n(Dry run — no files were modified)");
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: lines.join("\n"),
-          },
-        ],
-        details: {
+        const reportText = p.json
+          ? JSON.stringify(snapshot.report)
+          : formatSyncReport(snapshot.report, "sync") +
+            (p.dryRun ? "\n\n(dry run — no metadata written)" : "");
+        recordMetricSafe(ctx.cwd, {
+          kind: "tool",
+          tool: SYNC_TOOL.name,
           action: "sync",
-          results,
-          dryRun,
-          state: { initialized: true, schemaVersion: 1 },
-        } as DocgraphToolDetails & { results: typeof results; dryRun: boolean },
-      };
+          responseText: reportText,
+          latencyMs: Date.now() - started,
+          cacheHits: snapshot.index.stats.reusedFiles,
+          cacheMisses: snapshot.index.stats.parsedFiles,
+        });
+        return {
+          content: [{ type: "text", text: reportText }],
+          details: {
+            action: "sync",
+            dryRun: !!p.dryRun,
+            report: p.json ? undefined : snapshot.report,
+            state: { initialized: true, schemaVersion: SCHEMA_VERSION },
+          },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Sync failed";
+        return {
+          content: [{ type: "text", text: `Sync failed: ${message}` }],
+          details: {
+            action,
+            error: "sync_failed",
+            state: { initialized: isInitialized(ctx.cwd), schemaVersion: SCHEMA_VERSION },
+          },
+        };
+      }
     },
 
     renderCall(args, theme) {
       return new Text(
-        theme.fg("toolTitle", theme.bold("docgraph-sync ")) +
-          theme.fg("muted", args.path),
+        theme.fg("toolTitle", theme.bold("docgraph_sync ")) +
+          theme.fg("muted", args.action ?? args.path ?? "sync"),
         0,
         0,
       );
     },
 
     renderResult(result, _opts, theme) {
-      const text = contentText(result.content?.[0]);
-      const firstLine = text.split("\n")[0] ?? "";
-      return new Text(
-        theme.fg("muted", firstLine),
-        0,
-        0,
-      );
+      return new Text(theme.fg("muted", contentText(result.content?.[0]).split("\n")[0] ?? ""), 0, 0);
     },
   });
 }
