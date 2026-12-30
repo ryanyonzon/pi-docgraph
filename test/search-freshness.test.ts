@@ -51,6 +51,52 @@ function rebuild(cwd: string): void {
   assert.ok(readValid(cwd));
 }
 
+function boundedReadWithOpenReplacement(
+  cwd: string,
+  relPath: string,
+  maxBytes: number,
+  replaceBeforeOpen: () => void,
+) {
+  const originalOpenSync = fs.openSync;
+  const originalReadSync = fs.readSync;
+  const originalCloseSync = fs.closeSync;
+  let triggered = false;
+  let openCalls = 0;
+  let successfulOpens = 0;
+  let closeCalls = 0;
+  let readCalls = 0;
+
+  fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+    openCalls++;
+    if (!triggered) {
+      triggered = true;
+      replaceBeforeOpen();
+    }
+    const fd = originalOpenSync(...args);
+    successfulOpens++;
+    return fd;
+  }) as typeof fs.openSync;
+  fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+    readCalls++;
+    return originalReadSync(...args);
+  }) as typeof fs.readSync;
+  fs.closeSync = ((fd: number) => {
+    closeCalls++;
+    return originalCloseSync(fd);
+  }) as typeof fs.closeSync;
+  syncBuiltinESMExports();
+
+  try {
+    const result = safeReadFileBounded(cwd, relPath, maxBytes);
+    return { result, triggered, openCalls, successfulOpens, closeCalls, readCalls };
+  } finally {
+    fs.openSync = originalOpenSync;
+    fs.readSync = originalReadSync;
+    fs.closeSync = originalCloseSync;
+    syncBuiltinESMExports();
+  }
+}
+
 test("search-only files validate size, timestamps, identity, and metadata presence", () => {
   const cwd = makeTempRepo();
   try {
@@ -257,11 +303,17 @@ test("bounded reading enforces the size boundary and survives file growth after 
     const originalFstatSync = fs.fstatSync;
     const originalReadSync = fs.readSync;
     let bytesRead = 0;
-    fs.fstatSync = ((..._args: Parameters<typeof fs.fstatSync>) =>
-      ({
+    fs.fstatSync = ((...args: Parameters<typeof fs.fstatSync>) => {
+      const real = originalFstatSync(...args) as { dev?: unknown; ino?: unknown };
+      return {
         isFile: () => true,
+        isDirectory: () => false,
+        isSymbolicLink: () => false,
         size: 5n,
-      }) as unknown as ReturnType<typeof fs.fstatSync>) as typeof fs.fstatSync;
+        dev: real.dev,
+        ino: real.ino,
+      } as unknown as ReturnType<typeof fs.fstatSync>;
+    }) as typeof fs.fstatSync;
     fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
       const count = originalReadSync(...args);
       bytesRead += count;
@@ -277,6 +329,96 @@ test("bounded reading enforces the size boundary and survives file growth after 
       fs.fstatSync = originalFstatSync;
       fs.readSync = originalReadSync;
       syncBuiltinESMExports();
+    }
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("bounded reading rejects final-component symlink replacement before opening", () => {
+  const cwd = makeTempRepo();
+  const outside = makeTempRepo();
+  try {
+    writeFiles(cwd, { [SEARCH_PATH]: '{"inside":true}' });
+    const outsideFile = join(outside, "search-index.json");
+    writeFileSync(outsideFile, "OUTSIDE_SECRET_CONTENT");
+
+    const race = boundedReadWithOpenReplacement(cwd, SEARCH_PATH, 1024, () => {
+      rmSync(join(cwd, SEARCH_PATH));
+      symlinkSync(outsideFile, join(cwd, SEARCH_PATH));
+    });
+
+    assert.equal(race.triggered, true);
+    assert.equal(race.result.ok, false);
+    assert.equal(race.readCalls, 0);
+    assert.equal(race.closeCalls, race.successfulOpens);
+    assert.equal(JSON.stringify(race.result).includes("OUTSIDE_SECRET_CONTENT"), false);
+  } finally {
+    cleanupTemp(cwd);
+    cleanupTemp(outside);
+  }
+});
+
+test("bounded reading rejects intermediate-directory symlink replacement before opening", () => {
+  const cwd = makeTempRepo();
+  const outside = makeTempRepo();
+  try {
+    writeFiles(cwd, { [SEARCH_PATH]: '{"inside":true}' });
+    writeFileSync(join(outside, "search-index.json"), "OUTSIDE_SECRET_CONTENT");
+    const docDir = join(cwd, ".docgraph");
+    const backup = join(cwd, ".docgraph-backup");
+
+    const race = boundedReadWithOpenReplacement(cwd, SEARCH_PATH, 1024, () => {
+      renameSync(docDir, backup);
+      symlinkSync(outside, docDir, "dir");
+    });
+
+    assert.equal(race.triggered, true);
+    assert.equal(race.successfulOpens, 1);
+    assert.equal(race.result.ok, false);
+    if (!race.result.ok) assert.equal(race.result.reason, "outside-repository");
+    assert.equal(race.readCalls, 0);
+    assert.equal(race.closeCalls, race.successfulOpens);
+    assert.equal(JSON.stringify(race.result).includes("OUTSIDE_SECRET_CONTENT"), false);
+  } finally {
+    cleanupTemp(cwd);
+    cleanupTemp(outside);
+  }
+});
+
+test("bounded reading rejects same-path regular file replacement by inode mismatch", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, { [SEARCH_PATH]: '{"original":true}' });
+    const replacement = join(cwd, ".docgraph", "replacement.tmp");
+    writeFileSync(replacement, '{"replacement":true}');
+
+    const race = boundedReadWithOpenReplacement(cwd, SEARCH_PATH, 1024, () => {
+      renameSync(replacement, join(cwd, SEARCH_PATH));
+    });
+
+    assert.equal(race.triggered, true);
+    assert.equal(race.successfulOpens, 1);
+    assert.equal(race.result.ok, false);
+    if (!race.result.ok) assert.equal(race.result.reason, "missing");
+    assert.equal(race.readCalls, 0);
+    assert.equal(race.closeCalls, race.successfulOpens);
+    assert.equal(JSON.stringify(race.result).includes("replacement"), false);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("bounded reading accepts an unchanged legitimate file", () => {
+  const cwd = makeTempRepo();
+  try {
+    const content = '{"ok":true}';
+    writeFiles(cwd, { [SEARCH_PATH]: content });
+    const result = safeReadFileBounded(cwd, SEARCH_PATH, 1024);
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.content, content);
+      assert.equal(result.bytes, Buffer.byteLength(content));
     }
   } finally {
     cleanupTemp(cwd);

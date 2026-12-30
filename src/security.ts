@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -16,7 +17,62 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 
+import type { BigIntStats } from "node:fs";
+
 import type { CachedFileMetadata } from "./types.js";
+
+export type FileIdentityType = "file" | "directory" | "symlink" | "other";
+
+export interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+  type: FileIdentityType;
+}
+
+function identityFromStat(stat: BigIntStats): FileIdentity | null {
+  const dev = (stat as { dev?: unknown }).dev;
+  const ino = (stat as { ino?: unknown }).ino;
+  if (typeof dev !== "bigint" || typeof ino !== "bigint") return null;
+  const candidate = stat as unknown as {
+    isFile?: () => boolean;
+    isDirectory?: () => boolean;
+    isSymbolicLink?: () => boolean;
+  };
+  if (typeof candidate.isFile !== "function") return null;
+
+  let type: FileIdentityType = "other";
+  if (candidate.isFile()) {
+    type = "file";
+  } else if (
+    typeof candidate.isDirectory === "function" &&
+    candidate.isDirectory()
+  ) {
+    type = "directory";
+  } else if (
+    typeof candidate.isSymbolicLink === "function" &&
+    candidate.isSymbolicLink()
+  ) {
+    type = "symlink";
+  }
+  return { dev, ino, type };
+}
+
+function sameFileIdentity(
+  left: FileIdentity | null,
+  right: FileIdentity | null,
+): boolean {
+  return (
+    left !== null &&
+    right !== null &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.type === right.type
+  );
+}
+
+/** O_NOFOLLOW is unavailable on some platforms; identity verification still applies. */
+const READ_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 
 export interface FsObserver {
   /** Called before each lstat/stat/exists/realpath metadata operation. */
@@ -314,6 +370,8 @@ export interface AccessibleRepoPath {
   isSymlink: boolean;
   isFile: boolean;
   isDirectory: boolean;
+  /** Filesystem identity captured during validation. */
+  identity: FileIdentity;
 }
 
 export interface ResolveAccessibleOptions {
@@ -404,16 +462,19 @@ export function resolveAccessibleRepoPath(
   let isSymlink = false;
   let isFile = false;
   let isDirectory = false;
+  let identity: FileIdentity | null = null;
   try {
     observeStat(observer);
     isSymlink = lstatSync(full).isSymbolicLink();
     observeStat(observer);
-    const targetStat = statSync(full);
+    const targetStat = statSync(full, { bigint: true });
     isFile = targetStat.isFile();
     isDirectory = targetStat.isDirectory();
+    identity = identityFromStat(targetStat);
   } catch {
     return accessFailure("dangling-symlink");
   }
+  if (identity === null) return accessFailure("dangling-symlink");
 
   // Detect directory symlinks in any requested path component. Final file
   // symlinks remain supported, but traversing symlinked directories does not.
@@ -459,6 +520,7 @@ export function resolveAccessibleRepoPath(
       isSymlink,
       isFile,
       isDirectory,
+      identity,
     },
   };
 }
@@ -512,12 +574,48 @@ export function safeReadFileBounded(
   );
   if (!resolved.ok) return { ok: false, reason: resolved.reason };
 
+  const expectedIdentity = resolved.path.identity;
   let fd: number | null = null;
   try {
-    fd = openSync(resolved.path.canonicalFullPath, "r");
+    // Open the canonical target with O_NOFOLLOW where available so a
+    // final-component symlink swap cannot redirect the open.
+    fd = openSync(resolved.path.canonicalFullPath, READ_OPEN_FLAGS);
     observeStat(observer);
     const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) return { ok: false, reason: "not-a-file" };
+    const openedIdentity = identityFromStat(stat);
+    if (openedIdentity === null || openedIdentity.type !== "file") {
+      return { ok: false, reason: "not-a-file" };
+    }
+
+    // Revalidate the requested path after opening so intermediate-directory
+    // replacement or redirection is detected before reading.
+    const current = resolveAccessibleRepoPath(
+      root,
+      relPath,
+      {
+        requireFile: true,
+        rejectBinary: true,
+      },
+      observer,
+    );
+    if (!current.ok) return { ok: false, reason: current.reason };
+    if (
+      current.path.canonicalFullPath !== resolved.path.canonicalFullPath ||
+      current.path.canonicalPath !== resolved.path.canonicalPath
+    ) {
+      return { ok: false, reason: "missing" };
+    }
+
+    observeStat(observer);
+    const currentStat = lstatSync(current.path.canonicalFullPath, { bigint: true });
+    const currentIdentity = identityFromStat(currentStat);
+    if (!sameFileIdentity(openedIdentity, currentIdentity)) {
+      return { ok: false, reason: "missing" };
+    }
+    if (!sameFileIdentity(openedIdentity, expectedIdentity)) {
+      return { ok: false, reason: "missing" };
+    }
+
     if (stat.size > BigInt(maxBytes)) return { ok: false, reason: "too-large" };
 
     const chunkSize = Math.max(1, Math.min(64 * 1024, maxBytes + 1));
