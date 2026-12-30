@@ -196,7 +196,7 @@ test("search index never persists inline secrets while retaining surrounding ide
   }
 });
 
-test("normal context retrieval keeps zero source reads; recovery reports them", () => {
+test("normal context retrieval keeps zero source reads even when the search index is rejected", () => {
   const cwd = makeTempRepo();
   try {
     writeSearchFixture(cwd);
@@ -235,12 +235,14 @@ test("normal context retrieval keeps zero source reads; recovery reports them", 
     }
 
     writeFileSync(join(cwd, SEARCH_PATH), "corrupt");
-    const recovered = buildContext(cwd, {
+    const rejected = buildContext(cwd, {
       query: "How does the application retry a failed payment?",
       budget: 1200,
     });
-    assert.equal(recovered.search.recovered, true);
-    assert.ok(recovered.search.sourceReads > 0);
+    assert.equal(rejected.search.recovered, false);
+    assert.equal(rejected.search.sourceReads, 0);
+    assert.equal(rejected.search.empty, true);
+    assert.match(rejected.text, /docgraph_sync/);
   } finally {
     cleanupTemp(cwd);
   }
@@ -298,7 +300,8 @@ test("old analyzer search indexes are rejected, rebuilt sanitized, and never con
     // The old index still exists on disk but is never trusted.
     assert.equal(readSearchIndex(cwd, { config: loadConfig(cwd) }), null);
     const result = buildContext(cwd, { query: "uniquegithubsecret9876543210", budget: 1000 });
-    assert.equal(result.search.recovered, true);
+    assert.equal(result.search.recovered, false);
+    assert.equal(result.search.sourceReads, 0);
     assert.equal(result.search.empty, true);
     assert.doesNotMatch(result.text, /src\/auth-client\.ts/);
     const index = readIndex(cwd);

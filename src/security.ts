@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -481,6 +482,79 @@ export function safeReadFile(
     return readFileSync(resolved.path.canonicalFullPath, "utf-8");
   } catch {
     return null;
+  }
+}
+
+export type SafeBoundedReadResult =
+  | { ok: true; content: string; bytes: number }
+  | { ok: false; reason: RepoPathFailureReason | "too-large" };
+
+/**
+ * Resolve a readable regular file and read it only when it fits within
+ * maxBytes. The opened file handle is checked before reading, and the read
+ * loop remains bounded by maxBytes + 1 so a file that grows after the metadata
+ * check cannot cause an unbounded read. Never reads oversized contents.
+ */
+export function safeReadFileBounded(
+  root: string,
+  relPath: string,
+  maxBytes: number,
+  observer?: FsObserver,
+): SafeBoundedReadResult {
+  const resolved = resolveAccessibleRepoPath(
+    root,
+    relPath,
+    {
+      requireFile: true,
+      rejectBinary: true,
+    },
+    observer,
+  );
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(resolved.path.canonicalFullPath, "r");
+    observeStat(observer);
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return { ok: false, reason: "not-a-file" };
+    if (stat.size > BigInt(maxBytes)) return { ok: false, reason: "too-large" };
+
+    const chunkSize = Math.max(1, Math.min(64 * 1024, maxBytes + 1));
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const remaining = maxBytes - total + 1;
+      const bytesRead = readSync(
+        fd,
+        buffer,
+        0,
+        Math.min(buffer.length, remaining),
+        null,
+      );
+      if (bytesRead <= 0) break;
+      if (total + bytesRead > maxBytes) {
+        return { ok: false, reason: "too-large" };
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+    return {
+      ok: true,
+      content: Buffer.concat(chunks, total).toString("utf-8"),
+      bytes: total,
+    };
+  } catch {
+    return { ok: false, reason: "missing" };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* best-effort close */
+      }
+    }
   }
 }
 

@@ -1,11 +1,11 @@
 import { loadConfig, resolveBudget } from "./config.js";
 import { documentReasons } from "./health.js";
-import { buildIndexWithSearch, readIndex } from "./indexer.js";
+import { readIndex } from "./indexer.js";
 import { loadManifest } from "./documents.js";
 import { slugifyHeading } from "./markdown.js";
 import { gitChangedPathsForBoost } from "./context-git.js";
 import { estimateTokens } from "./tokens.js";
-import { readSearchIndex } from "./search-index.js";
+import { readSearchIndexResult } from "./search-index.js";
 import { searchSourceIndex, type SourceFileMatch } from "./search-query.js";
 import { STOPWORDS, normalizeAlnum, tokenizeQuery } from "./search-text.js";
 import type {
@@ -384,15 +384,13 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
 
   let searchInfo = emptySearchInfo(terms, decision.reason);
   let searchResults: SourceFileMatch[] = [];
-  let effectiveIndex = index;
+  let searchIndexFailure: string | null = null;
 
   if (decision.run) {
     const started = Date.now();
     let indexRead = false;
     let indexBytesRead = 0;
-    let recovered = false;
-    let recoveredSourceReads = 0;
-    let searchIndex = readSearchIndex(root, {
+    const searchRead = readSearchIndexResult(root, {
       config,
       projectIndex: index,
       onRead(bytes) {
@@ -400,37 +398,45 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
         indexBytesRead += bytes;
       },
     });
-    if (!searchIndex) {
-      const rebuilt = buildIndexWithSearch(root, {
-        previous: index,
-        write: false,
+    if (searchRead.index) {
+      const result = searchSourceIndex(searchRead.index, query, {
+        projectIndex: index,
+        changedPaths: changed,
       });
-      searchIndex = rebuilt.searchIndex;
-      effectiveIndex = rebuilt.index;
-      recovered = true;
-      recoveredSourceReads =
-        rebuilt.index.stats.filesRead + rebuilt.index.stats.search.sourceReads;
+      searchResults = result.files;
+      searchInfo = {
+        executed: true,
+        reason: decision.reason,
+        terms: result.terms,
+        candidateFiles: result.candidateFiles,
+        matchedFiles: result.matchedFiles,
+        returnedFiles: result.returnedFiles,
+        returnedSnippets: result.returnedSnippets,
+        indexRead,
+        indexBytesRead,
+        recovered: false,
+        sourceReads: 0,
+        durationMs: Date.now() - started,
+        empty: result.empty,
+      };
+    } else {
+      searchIndexFailure = searchRead.failure ?? "unavailable";
+      searchInfo = {
+        executed: true,
+        reason: decision.reason,
+        terms,
+        candidateFiles: 0,
+        matchedFiles: 0,
+        returnedFiles: 0,
+        returnedSnippets: 0,
+        indexRead,
+        indexBytesRead,
+        recovered: false,
+        sourceReads: 0,
+        durationMs: Date.now() - started,
+        empty: true,
+      };
     }
-    const result = searchSourceIndex(searchIndex, query, {
-      projectIndex: effectiveIndex,
-      changedPaths: changed,
-    });
-    searchResults = result.files;
-    searchInfo = {
-      executed: true,
-      reason: decision.reason,
-      terms: result.terms,
-      candidateFiles: result.candidateFiles,
-      matchedFiles: result.matchedFiles,
-      returnedFiles: result.returnedFiles,
-      returnedSnippets: result.returnedSnippets,
-      indexRead,
-      indexBytesRead,
-      recovered,
-      sourceReads: recoveredSourceReads,
-      durationMs: Date.now() - started,
-      empty: result.empty,
-    };
   }
 
   // Start with structural matches, then merge lexical source-content matches.
@@ -482,7 +488,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
         }
       }
     } else {
-      const entry = effectiveIndex.files[result.file] ?? null;
+      const entry = index.files[result.file] ?? null;
       const symbols = result.snippets
         .filter((s) => s.symbol)
         .map((s) => ({
@@ -754,7 +760,9 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   }
 
   if (searchInfo.executed && searchInfo.empty && matches.length > 0) {
-    text += "\n\nSource-content search found no sufficiently relevant lexical matches.";
+    text += searchIndexFailure
+      ? `\n\nSource-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
+      : "\n\nSource-content search found no sufficiently relevant lexical matches.";
   }
 
   const extraOmitted = Math.max(
@@ -780,7 +788,9 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     attachedTests.length === 0
   ) {
     text = searchInfo.executed
-      ? `No indexed matches for "${query}". Source-content search found no sufficiently relevant lexical matches. Try a file, symbol, module, or distinctive implementation term; run docgraph_sync to refresh the index.`
+      ? searchIndexFailure
+        ? `No indexed matches for "${query}". Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
+        : `No indexed matches for "${query}". Source-content search found no sufficiently relevant lexical matches. Try a file, symbol, module, or distinctive implementation term; run docgraph_sync to refresh the index.`
       : `No indexed matches for "${query}". Try a file, symbol, or module name; run docgraph_sync to refresh the index.`;
   }
 

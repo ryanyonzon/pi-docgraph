@@ -140,7 +140,8 @@ project/
 - inverted term postings with line numbers and token positions for snippet ranges and exact-phrase checks
 - skipped oversized files with reason metadata; binary/secret/excluded/ignored files are not indexed
 - content is sanitized in memory before tokenization so recognized inline credentials and private-key blocks do not enter postings
-- structural, path, posting, and main-index cross-reference validation rejects inconsistent or corrupted indexes before use
+- structural, path, posting, main-index cross-reference, and search-only metadata freshness validation rejects inconsistent, stale, or corrupted indexes before use
+- the configured search-index size limit is enforced on the opened file before contents are loaded, with bounded reads protecting against growth races
 
 `.docgraph/manifest.json` tracks documentation:
 
@@ -188,7 +189,7 @@ Structural validation (file existence, symbols, links, fingerprints, index integ
 - Ranking: deterministic BM25-style term scoring with query-term coverage, exact phrase/identifier bonuses, exact symbol and path bonuses, test-file down-weighting, and stable score/path/line tie-breaking. Noise filtering requires multiple query terms, minimum coverage/score, and bounded results/snippets with overlapping ranges merged.
 - Incremental lifecycle: new/modified/deleted/renamed files update only affected postings using the same metadata/Git/fingerprint caches as the structural index. Analyzer (including sanitization behavior), schema, config/exclusion, path/posting integrity, fingerprint/reference consistency, or corruption failures reject the index safely; incompatible indexes are rebuilt with the current sanitized pipeline. Search index persistence is atomic and failure is reported before the project index is marked current; a failed rebuild is never treated as a valid current index.
 - Limits and privacy: source content is never duplicated into the index; retrieval returns line references and does not reread source files. Large files above `indexing.maxAnalysisBytes` are fingerprinted structurally where applicable but skipped from search and recorded as skipped. Secret/credential files, symlink aliases, binaries, ignored files, and generated metadata never enter the index.
-- Corruption recovery: missing, corrupt, schema/analyzer-incompatible, or internally inconsistent search indexes are rebuilt in memory for the requesting context query; `sync`/`init` persist repairs atomically. Normal structural and lexical retrieval performs zero source-content reads; exceptional in-memory recovery that must reread source content reports those reads in `ContextResult.search.sourceReads`.
+- Corruption recovery: missing, corrupt, oversized, schema/analyzer-incompatible, metadata-stale, or internally inconsistent search indexes are rejected for the requesting context query; structural results and a stale-index diagnostic are returned without scanning source content. `sync`/`init` persist repairs atomically. Normal structural and lexical retrieval performs zero source-content reads (`ContextResult.search.sourceReads` stays 0).
 - Limitation: lexical matching cannot infer synonyms or semantic intent. If a query uses words absent from source content and metadata, no match is returned; the response explicitly reports when no sufficiently relevant lexical matches exist. Search results provide paths, line ranges, and retrieval evidence; they do not automatically return source-code snippets. Use Pi's `read` tool to inspect the referenced source lines.
 
 ## Progressive reading

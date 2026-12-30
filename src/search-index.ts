@@ -12,6 +12,7 @@ import {
   isGeneratedPath,
   isSecretPath,
   safeReadFile,
+  safeReadFileBounded,
   safeStatFile,
   validateRepoRelativePath,
   writeGenerated,
@@ -26,14 +27,14 @@ import {
   type ProjectIndex,
   type SearchIndexingStats,
 } from "./types.js";
-import { sha256 } from "./utils.js";
+import { sameFileMetadata, sha256 } from "./utils.js";
 
 /** Bump when the persisted search-index schema changes. */
 export const SEARCH_INDEX_SCHEMA_VERSION = 1;
 /** Bump when sanitization, tokenization, or term normalization changes. */
 export const SEARCH_ANALYZER_VERSION = "2";
 
-const MAX_SEARCH_INDEX_BYTES = 256 * 1024 * 1024;
+export const MAX_SEARCH_INDEX_BYTES = 256 * 1024 * 1024;
 const MAX_SEARCH_FILES = 500_000;
 const MAX_SKIPPED_FILES = 500_000;
 const MAX_SEARCH_TERMS = 2_000_000;
@@ -230,6 +231,13 @@ export interface SearchIndexValidationOptions {
   configHash?: string;
   projectIndex?: ProjectIndex;
   root?: string;
+  /**
+   * Compare search-only entries against current filesystem metadata. Strict
+   * validation (default true) is required for retrieval; incremental indexing
+   * may skip this check because it verifies every discovered search-only file
+   * and removes stale entries while rebuilding.
+   */
+  checkSearchOnlyFreshness?: boolean;
 }
 
 type DetailedValidation =
@@ -382,12 +390,18 @@ function validateSearchIndexDetailed(
         }
       } else if (mainEntry) {
         return failure("missing-file-reference");
-      } else if (options.root) {
+      } else {
         // Search-only text artifacts are not part of the structural index; use
-        // a containment-checked metadata probe (never a content read) to reject
-        // stale/deleted paths or secret/symlink aliases.
+        // a containment-checked metadata probe (never a content read) and
+        // compare exact filesystem identity to reject stale/deleted paths,
+        // missing metadata, or secret/symlink aliases.
+        if (options.checkSearchOnlyFreshness === false) continue;
+        if (!options.root) return failure("invalid-metadata");
         const stat = safeStatFile(options.root, path);
         if (!stat.ok) return failure("missing-file-reference");
+        if (!sameFileMetadata(entry, stat.metadata)) {
+          return failure("fingerprint-mismatch");
+        }
       }
     }
   }
@@ -524,6 +538,8 @@ export interface ReadSearchIndexOptions {
   config?: Pick<DocgraphConfig, "exclude" | "indexing">;
   /** Validated structural index used for cross-reference checks. */
   projectIndex?: ProjectIndex | null;
+  /** Compare search-only entries against current metadata (default true). */
+  checkSearchOnlyFreshness?: boolean;
   observer?: FsObserver;
   onRead?: (bytes: number) => void;
 }
@@ -561,11 +577,22 @@ export function readSearchIndexResult(
   options: ReadSearchIndexOptions = {},
 ): SearchIndexReadResult {
   try {
-    const raw = safeReadFile(root, SEARCH_INDEX_PATH, options.observer);
-    if (raw === null) return { index: null, failure: "missing" };
+    const read = safeReadFileBounded(
+      root,
+      SEARCH_INDEX_PATH,
+      MAX_SEARCH_INDEX_BYTES,
+      options.observer,
+    );
+    if (!read.ok) {
+      return {
+        index: null,
+        failure: read.reason === "too-large" ? "index-too-large" : "missing",
+      };
+    }
+    const raw = read.content;
     const bytes = Buffer.byteLength(raw);
-    options.onRead?.(bytes);
-    if (bytes > MAX_SEARCH_INDEX_BYTES) {
+    options.onRead?.(read.bytes);
+    if (read.bytes > MAX_SEARCH_INDEX_BYTES || bytes > MAX_SEARCH_INDEX_BYTES) {
       return { index: null, failure: "index-too-large" };
     }
     let parsed: unknown;
@@ -593,6 +620,7 @@ export function readSearchIndexResult(
       config: options.config,
       projectIndex,
       root,
+      checkSearchOnlyFreshness: options.checkSearchOnlyFreshness,
     });
     if (!validated.ok) return { index: null, failure: validated.failure };
     return { index: validated.index, failure: null };

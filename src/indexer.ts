@@ -539,6 +539,7 @@ export function buildIndexWithSearch(
     : readSearchIndex(root, {
         config,
         projectIndex: previous,
+        checkSearchOnlyFreshness: false,
         observer,
         onRead(bytes) {
           searchIndexReads++;

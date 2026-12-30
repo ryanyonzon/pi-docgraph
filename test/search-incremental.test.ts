@@ -149,16 +149,18 @@ test("search index recovers from corruption and version mismatches; context reco
     assert.ok(afterSchema.stats.search.filesIndexed > 0);
     assert.ok(readSearch(cwd));
 
-    // Context can still answer from a transient in-memory rebuild when the
-    // persisted search index is corrupt, and sync repairs the persisted file.
+    // Context rejects a corrupt search index without scanning source content;
+    // sync repairs the persisted file for subsequent retrieval.
     writeFileSync(join(cwd, SEARCH_PATH), "corrupt");
     const contextResult = buildContext(cwd, {
       query: "How does the application retry a failed payment?",
       budget: 1200,
     });
     assert.equal(contextResult.search.executed, true);
-    assert.equal(contextResult.search.recovered, true);
-    assert.match(contextResult.text, /src\/ledger\/engine\.ts/);
+    assert.equal(contextResult.search.recovered, false);
+    assert.equal(contextResult.search.sourceReads, 0);
+    assert.equal(contextResult.search.empty, true);
+    assert.match(contextResult.text, /docgraph_sync/);
     syncService(cwd);
     assert.ok(readSearch(cwd));
   } finally {
