@@ -189,6 +189,7 @@ export interface CachedFileMetadata {
   ctimeNs: string;
   ino: string;
   dev: string;
+  mode?: number;
 }
 
 export interface PackageJsonMetadata {

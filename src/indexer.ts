@@ -541,6 +541,7 @@ export function buildIndexWithSearch(
         config,
         projectIndex: previous,
         checkSearchOnlyFreshness: false,
+        checkSkippedFreshness: false,
         observer,
         onRead(bytes) {
           searchIndexReads++;
@@ -655,14 +656,14 @@ export function buildIndexWithSearch(
       // Search index may be stale/missing while the structural cache is valid.
       if (searchable && !searchResolved) {
         if (scannedFile.size > maxAnalysisBytes) {
-          searchAccumulator.skipFile(relPath, "size", scannedFile.size);
+          searchAccumulator.skipFile(relPath, "size", scannedFile);
         } else {
           const content = safeReadFile(root, relPath, observer);
           searchSourceReads++;
           if (content === null) {
-            searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+            searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
           } else if (content.includes("\0")) {
-            searchAccumulator.skipFile(relPath, "binary", scannedFile.size);
+            searchAccumulator.skipFile(relPath, "binary", scannedFile);
           } else {
             processSearchContent(
               relPath,
@@ -686,7 +687,7 @@ export function buildIndexWithSearch(
       const hashed = safeHashFile(root, relPath, observer);
       if (!hashed.ok) {
         if (searchable && !searchResolved) {
-          searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+          searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
         }
         continue;
       }
@@ -700,7 +701,7 @@ export function buildIndexWithSearch(
       content = safeReadFile(root, relPath, observer);
       if (content === null) {
         if (searchable && !searchResolved) {
-          searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+          searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
         }
         continue;
       }
@@ -709,7 +710,7 @@ export function buildIndexWithSearch(
       stats.bytesRead += contentBytes;
       if (content.includes("\0")) {
         if (searchable && !searchResolved) {
-          searchAccumulator.skipFile(relPath, "binary", scannedFile.size);
+          searchAccumulator.skipFile(relPath, "binary", scannedFile);
         }
         continue;
       }
@@ -723,7 +724,7 @@ export function buildIndexWithSearch(
 
     if (searchable && !searchResolved) {
       if (tooLarge) {
-        searchAccumulator.skipFile(relPath, "size", scannedFile.size);
+        searchAccumulator.skipFile(relPath, "size", scannedFile);
       } else {
         processSearchContent(relPath, content!, hash, scannedFile, gitDirty);
       }
@@ -796,17 +797,17 @@ export function buildIndexWithSearch(
       continue;
     }
     if (scannedFile.size > maxAnalysisBytes) {
-      searchAccumulator.skipFile(relPath, "size", scannedFile.size);
+      searchAccumulator.skipFile(relPath, "size", scannedFile);
       continue;
     }
     const content = safeReadFile(root, relPath, observer);
     searchSourceReads++;
     if (content === null) {
-      searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+      searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
       continue;
     }
     if (content.includes("\0")) {
-      searchAccumulator.skipFile(relPath, "binary", scannedFile.size);
+      searchAccumulator.skipFile(relPath, "binary", scannedFile);
       continue;
     }
     processSearchContent(relPath, content, sha256(content), scannedFile, gitDirty);

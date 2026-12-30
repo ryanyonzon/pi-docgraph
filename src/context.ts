@@ -5,7 +5,10 @@ import { loadManifest } from "./documents.js";
 import { slugifyHeading } from "./markdown.js";
 import { gitChangedPathsForBoost } from "./context-git.js";
 import { createBudgetReport, estimateTokens, fitTextToBudget } from "./tokens.js";
-import { readSearchIndexResult } from "./search-index.js";
+import {
+  readSearchIndexResult,
+  type SkippedFileFreshnessIssue,
+} from "./search-index.js";
 import { searchSourceIndex, type SourceFileMatch } from "./search-query.js";
 import { STOPWORDS, normalizeAlnum, tokenizeQuery } from "./search-text.js";
 import type {
@@ -312,6 +315,27 @@ interface MatchRecord {
   source?: ContextSourceMatch[];
 }
 
+function formatStaleSearchIndex(issues: SkippedFileFreshnessIssue[]): string {
+  const lines = [
+    "DOCGRAPH SEARCH INDEX STALE",
+    "",
+    `Affected files: ${issues.length}`,
+    "",
+  ];
+  const shown = issues.slice(0, 10);
+  for (const issue of shown) {
+    lines.push(`- ${issue.path}`);
+    lines.push(`  Previously skipped: ${issue.previousReason}`);
+    lines.push(`  Status: ${issue.status}`);
+    lines.push(`  ${issue.detail}`);
+  }
+  if (issues.length > shown.length) {
+    lines.push(`- ... ${issues.length - shown.length} more affected file(s)`);
+  }
+  lines.push("", "Run docgraph_sync to rebuild the search index.");
+  return lines.join("\n");
+}
+
 function emptySearchInfo(terms: string[], reason: string): ContextSearchInfo {
   return {
     executed: false,
@@ -419,6 +443,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   let searchInfo = emptySearchInfo(terms, decision.reason);
   let searchResults: SourceFileMatch[] = [];
   let searchIndexFailure: string | null = null;
+  let searchIndexIssues: SkippedFileFreshnessIssue[] = [];
 
   if (decision.run) {
     const started = Date.now();
@@ -455,6 +480,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
       };
     } else {
       searchIndexFailure = searchRead.failure ?? "unavailable";
+      searchIndexIssues = searchRead.issues ?? [];
       searchInfo = {
         executed: true,
         reason: decision.reason,
@@ -765,9 +791,11 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     attachedTests.length === 0
   ) {
     let text = searchInfo.executed
-      ? searchIndexFailure
-        ? `No indexed matches for "${query}". Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
-        : `No indexed matches for "${query}". Source-content search found no sufficiently relevant lexical matches. Try a file, symbol, module, or distinctive implementation term; run docgraph_sync to refresh the index.`
+      ? searchIndexFailure === "stale-skipped" && searchIndexIssues.length > 0
+        ? `No indexed matches for "${query}".\n\n${formatStaleSearchIndex(searchIndexIssues)}`
+        : searchIndexFailure
+          ? `No indexed matches for "${query}". Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
+          : `No indexed matches for "${query}". Source-content search found no sufficiently relevant lexical matches. Try a file, symbol, module, or distinctive implementation term; run docgraph_sync to refresh the index.`
       : `No indexed matches for "${query}". Try a file, symbol, or module name; run docgraph_sync to refresh the index.`;
     const recovery = "Use a larger budget or a shorter query.";
     let truncated = false;
@@ -813,10 +841,14 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   }
 
   const searchDiagnostic =
-    searchInfo.executed && searchInfo.empty && matches.length > 0
-      ? searchIndexFailure
-        ? `Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
-        : "Source-content search found no sufficiently relevant lexical matches."
+    searchInfo.executed &&
+    searchInfo.empty &&
+    (matches.length > 0 || searchIndexFailure === "stale-skipped")
+      ? searchIndexFailure === "stale-skipped" && searchIndexIssues.length > 0
+        ? formatStaleSearchIndex(searchIndexIssues)
+        : searchIndexFailure
+          ? `Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
+          : "Source-content search found no sufficiently relevant lexical matches."
       : "";
 
   const recoveryHint =

@@ -307,6 +307,7 @@ export interface ScannedFile {
   ctimeNs?: string;
   ino?: string;
   dev?: string;
+  mode?: number;
 }
 
 export interface ScanOptions {
@@ -542,6 +543,7 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
         ctimeNs: stat.ctimeNs.toString(),
         ino: stat.ino.toString(),
         dev: stat.dev.toString(),
+        mode: Number(stat.mode),
       });
     }
 

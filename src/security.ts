@@ -170,14 +170,44 @@ function isInside(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + sep);
 }
 
-function lexists(path: string, observer?: FsObserver): boolean {
+function isMetadataAccessError(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code)
+      : "";
+  return (
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "EIO" ||
+    code === "EBUSY" ||
+    code === "EMFILE" ||
+    code === "ENFILE" ||
+    code === "ENOMEM"
+  );
+}
+
+function metadataFailure(
+  error: unknown,
+  fallback: RepoPathFailureReason,
+): RepoPathFailureReason {
+  return isMetadataAccessError(error) ? "metadata-unavailable" : fallback;
+}
+
+function lexistsStatus(
+  path: string,
+  observer?: FsObserver,
+): "present" | "missing" | "unavailable" {
   observeStat(observer);
   try {
     lstatSync(path);
-    return true;
-  } catch {
-    return false;
+    return "present";
+  } catch (error) {
+    return isMetadataAccessError(error) ? "unavailable" : "missing";
   }
+}
+
+function lexists(path: string, observer?: FsObserver): boolean {
+  return lexistsStatus(path, observer) === "present";
 }
 
 function normalizeInputPath(relPath: string): string {
@@ -360,6 +390,7 @@ export type RepoPathFailureReason =
   | "invalid-path"
   | "outside-repository"
   | "missing"
+  | "metadata-unavailable"
   | "dangling-symlink"
   | "secret"
   | "directory-symlink"
@@ -440,30 +471,40 @@ export function resolveAccessibleRepoPath(
   // Walk up to the nearest existing entry (including dangling symlinks),
   // resolving symlinks along the way so a symlink can never escape the root.
   let probe = full;
-  while (!lexists(probe, observer)) {
+  let probeStatus: "present" | "missing" | "unavailable" = "missing";
+  for (;;) {
+    probeStatus = lexistsStatus(probe, observer);
+    if (probeStatus === "unavailable") {
+      return accessFailure("metadata-unavailable");
+    }
+    if (probeStatus === "present") break;
     const parent = dirname(probe);
     if (parent === probe) break;
     probe = parent;
   }
-  if (lexists(probe, observer)) {
+  if (probeStatus === "present") {
     let realProbe: string;
     try {
       observeStat(observer);
       realProbe = realpathSync(probe);
-    } catch {
-      return accessFailure("dangling-symlink");
+    } catch (error) {
+      return accessFailure(metadataFailure(error, "dangling-symlink"));
     }
     if (!isInside(realR, realProbe)) return accessFailure("outside-repository");
   }
 
-  if (!lexists(full, observer)) return accessFailure("missing");
+  const fullStatus = lexistsStatus(full, observer);
+  if (fullStatus === "unavailable") {
+    return accessFailure("metadata-unavailable");
+  }
+  if (fullStatus !== "present") return accessFailure("missing");
 
   let realFull: string;
   try {
     observeStat(observer);
     realFull = realpathSync(full);
-  } catch {
-    return accessFailure("dangling-symlink");
+  } catch (error) {
+    return accessFailure(metadataFailure(error, "dangling-symlink"));
   }
   if (!isInside(realR, realFull)) return accessFailure("outside-repository");
 
@@ -482,8 +523,8 @@ export function resolveAccessibleRepoPath(
     isFile = targetStat.isFile();
     isDirectory = targetStat.isDirectory();
     identity = identityFromStat(targetStat);
-  } catch {
-    return accessFailure("dangling-symlink");
+  } catch (error) {
+    return accessFailure(metadataFailure(error, "dangling-symlink"));
   }
   if (identity === null) return accessFailure("dangling-symlink");
 
@@ -493,19 +534,23 @@ export function resolveAccessibleRepoPath(
   let cursor = lexRoot;
   for (const segment of requestedRel ? requestedRel.split("/") : []) {
     cursor = resolve(cursor, segment);
-    if (!lexists(cursor, observer)) break;
+    const cursorStatus = lexistsStatus(cursor, observer);
+    if (cursorStatus === "unavailable") {
+      return accessFailure("metadata-unavailable");
+    }
+    if (cursorStatus !== "present") break;
     try {
       observeStat(observer);
       if (lstatSync(cursor).isSymbolicLink()) {
         try {
           observeStat(observer);
           if (statSync(cursor).isDirectory()) hasDirectorySymlink = true;
-        } catch {
-          return accessFailure("dangling-symlink");
+        } catch (error) {
+          return accessFailure(metadataFailure(error, "dangling-symlink"));
         }
       }
-    } catch {
-      return accessFailure("dangling-symlink");
+    } catch (error) {
+      return accessFailure(metadataFailure(error, "dangling-symlink"));
     }
   }
   if (hasDirectorySymlink && opts.rejectDirectorySymlinks !== false) {
@@ -961,10 +1006,14 @@ export function safeStatFile(
         ctimeNs: stat.ctimeNs.toString(),
         ino: stat.ino.toString(),
         dev: stat.dev.toString(),
+        mode: Number(stat.mode),
       },
     };
-  } catch {
-    return { ok: false, reason: "missing" };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: metadataFailure(error, "missing"),
+    };
   }
 }
 

@@ -173,6 +173,11 @@ function sourceIssueForFailure(target: string, reason: RepoPathFailureReason): S
   switch (reason) {
     case "missing":
       return { kind: "missing-file", message: `Missing source reference: ${target}` };
+    case "metadata-unavailable":
+      return {
+        kind: "unfingerprintable-source",
+        message: `Unfingerprintable source reference: ${target} — filesystem metadata unavailable`,
+      };
     case "invalid-path":
     case "outside-repository":
       return { kind: "missing-file", message: `Source reference escapes repository: ${target}` };

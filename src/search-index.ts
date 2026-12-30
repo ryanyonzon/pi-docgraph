@@ -31,7 +31,9 @@ import {
 import { sameFileMetadata, sha256 } from "./utils.js";
 
 /** Bump when the persisted search-index schema changes. */
-export const SEARCH_INDEX_SCHEMA_VERSION = 1;
+export const SEARCH_INDEX_SCHEMA_VERSION = 2;
+/** Bump when file classification/skip policy changes. */
+export const SEARCH_INDEX_POLICY_VERSION = 1;
 /** Bump when sanitization, tokenization, or term normalization changes. */
 export const SEARCH_ANALYZER_VERSION = "2";
 
@@ -63,10 +65,16 @@ export interface SearchIndexedFile {
 export interface SearchSkippedFile {
   reason: "size" | "binary" | "unreadable";
   size: number;
+  mtimeNs?: string;
+  ctimeNs?: string;
+  ino?: string;
+  dev?: string;
+  mode?: number;
 }
 
 export interface SearchIndex {
   version: number;
+  policyVersion: number;
   analyzerVersion: string;
   configHash: string;
   generatedAt: string;
@@ -82,6 +90,20 @@ export interface SearchFileMetadata {
   ctimeNs?: string;
   ino?: string;
   dev?: string;
+  mode?: number;
+}
+
+export type SkippedFileFreshnessStatus =
+  | "current"
+  | "stale"
+  | "missing"
+  | "unverifiable";
+
+export interface SkippedFileFreshnessIssue {
+  path: string;
+  status: Exclude<SkippedFileFreshnessStatus, "current">;
+  previousReason: SearchSkippedFile["reason"];
+  detail: string;
 }
 
 export interface TokenizedSource {
@@ -189,6 +211,7 @@ function hasOnlyKeys(value: Record<string, unknown>, allowed: Set<string>): bool
 
 const TOP_LEVEL_KEYS = new Set([
   "version",
+  "policyVersion",
   "analyzerVersion",
   "configHash",
   "generatedAt",
@@ -208,17 +231,27 @@ const FILE_ENTRY_KEYS = new Set([
   "dev",
   "gitDirty",
 ]);
-const SKIPPED_ENTRY_KEYS = new Set(["reason", "size"]);
+const SKIPPED_ENTRY_KEYS = new Set([
+  "reason",
+  "size",
+  "mtimeNs",
+  "ctimeNs",
+  "ino",
+  "dev",
+  "mode",
+]);
 
 export type SearchIndexValidationFailure =
   | "invalid-schema"
   | "incompatible-version"
+  | "incompatible-policy"
   | "incompatible-analyzer"
   | "invalid-config-hash"
   | "invalid-metadata"
   | "invalid-files"
   | "invalid-paths"
   | "invalid-skipped"
+  | "stale-skipped"
   | "invalid-terms"
   | "invalid-postings"
   | "missing-file-reference"
@@ -232,6 +265,7 @@ export interface SearchIndexValidationOptions {
   configHash?: string;
   projectIndex?: ProjectIndex;
   root?: string;
+  observer?: FsObserver;
   /**
    * Compare search-only entries against current filesystem metadata. Strict
    * validation (default true) is required for retrieval; incremental indexing
@@ -239,14 +273,113 @@ export interface SearchIndexValidationOptions {
    * and removes stale entries while rebuilding.
    */
   checkSearchOnlyFreshness?: boolean;
+  /**
+   * Compare skipped entries against current filesystem metadata. Strict
+   * validation (default true) is required for retrieval; incremental indexing
+   * may skip this check because it re-evaluates every discovered skipped file
+   * and refreshes/removes stale entries while rebuilding.
+   */
+  checkSkippedFreshness?: boolean;
 }
 
 type DetailedValidation =
   | { ok: true; index: SearchIndex }
-  | { ok: false; failure: SearchIndexValidationFailure };
+  | {
+      ok: false;
+      failure: SearchIndexValidationFailure;
+      issues?: SkippedFileFreshnessIssue[];
+    };
 
-function failure(f: SearchIndexValidationFailure): DetailedValidation {
-  return { ok: false, failure: f };
+function failure(
+  f: SearchIndexValidationFailure,
+  issues?: SkippedFileFreshnessIssue[],
+): DetailedValidation {
+  return { ok: false, failure: f, ...(issues ? { issues } : {}) };
+}
+
+type SkippedEntryFreshnessCheck =
+  | { status: "current" }
+  | {
+      status: Exclude<SkippedFileFreshnessStatus, "current">;
+      detail: string;
+    };
+
+/**
+ * Metadata-only freshness validation for a skipped search entry. Never opens
+ * or reads source content; uses the shared containment-checked stat helper.
+ */
+function checkSkippedEntryFreshness(
+  root: string,
+  path: string,
+  entry: SearchSkippedFile,
+  config: Pick<DocgraphConfig, "exclude" | "indexing"> | undefined,
+  observer?: FsObserver,
+): SkippedEntryFreshnessCheck {
+  const stat = safeStatFile(root, path, observer);
+  if (!stat.ok) {
+    switch (stat.reason) {
+      case "missing":
+        return { status: "missing", detail: "Recorded file is missing." };
+      case "not-a-file":
+        return {
+          status: "stale",
+          detail: "Filesystem object is no longer a regular file.",
+        };
+      case "metadata-unavailable":
+        return {
+          status: "unverifiable",
+          detail: "Filesystem metadata could not be verified.",
+        };
+      case "outside-repository":
+      case "dangling-symlink":
+      case "secret":
+      case "directory-symlink":
+      case "invalid-path":
+      case "binary":
+        return {
+          status: "stale",
+          detail: "Path no longer resolves to an allowed repository file.",
+        };
+      default:
+        return {
+          status: "unverifiable",
+          detail: "Filesystem metadata could not be verified.",
+        };
+    }
+  }
+
+  const current = stat.metadata;
+  if (entry.size !== current.size) {
+    return { status: "stale", detail: "File size changed." };
+  }
+  if (entry.ino !== current.ino || entry.dev !== current.dev) {
+    return { status: "stale", detail: "File identity changed." };
+  }
+  if (entry.mtimeNs !== current.mtimeNs || entry.ctimeNs !== current.ctimeNs) {
+    return { status: "stale", detail: "Modification metadata changed." };
+  }
+  if (entry.mode !== undefined) {
+    if (current.mode === undefined) {
+      return {
+        status: "unverifiable",
+        detail: "File mode metadata is unavailable.",
+      };
+    }
+    if (entry.mode !== current.mode) {
+      return { status: "stale", detail: "File mode changed." };
+    }
+  }
+  if (
+    entry.reason === "size" &&
+    config &&
+    current.size <= config.indexing.maxAnalysisBytes
+  ) {
+    return {
+      status: "stale",
+      detail: "File is now within the indexing size limit.",
+    };
+  }
+  return { status: "current" };
 }
 
 function validateSearchPath(
@@ -280,6 +413,9 @@ function validateSearchIndexDetailed(
   }
   if (value.version !== SEARCH_INDEX_SCHEMA_VERSION) {
     return failure("incompatible-version");
+  }
+  if (value.policyVersion !== SEARCH_INDEX_POLICY_VERSION) {
+    return failure("incompatible-policy");
   }
   if (value.analyzerVersion !== SEARCH_ANALYZER_VERSION) {
     return failure("incompatible-analyzer");
@@ -341,6 +477,7 @@ function validateSearchIndexDetailed(
 
   const skippedKeys = Object.keys(value.skipped);
   if (skippedKeys.length > MAX_SKIPPED_FILES) return failure("limits-exceeded");
+  const skippedEntries = new Map<string, SearchSkippedFile>();
   for (const path of skippedKeys) {
     if (!validateSearchPath(path, ignoreRules)) return failure("invalid-paths");
     if (fileEntries.has(path)) return failure("invalid-skipped");
@@ -350,10 +487,18 @@ function validateSearchIndexDetailed(
     }
     if (
       (entry.reason !== "size" && entry.reason !== "unreadable") ||
-      !isSafeNonNegativeInteger(entry.size)
+      !isSafeNonNegativeInteger(entry.size) ||
+      !isMetadataString(entry.mtimeNs) ||
+      !isMetadataString(entry.ctimeNs) ||
+      !isMetadataString(entry.ino) ||
+      !isMetadataString(entry.dev)
     ) {
       return failure("invalid-skipped");
     }
+    if (entry.mode !== undefined && !isSafeNonNegativeInteger(entry.mode)) {
+      return failure("invalid-skipped");
+    }
+    skippedEntries.set(path, entry as unknown as SearchSkippedFile);
   }
 
   if (options.projectIndex) {
@@ -407,6 +552,29 @@ function validateSearchIndexDetailed(
         }
       }
     }
+  }
+
+  if (options.checkSkippedFreshness !== false && skippedEntries.size > 0) {
+    if (!options.root) return failure("invalid-metadata");
+    const issues: SkippedFileFreshnessIssue[] = [];
+    for (const [path, entry] of skippedEntries) {
+      const freshness = checkSkippedEntryFreshness(
+        options.root,
+        path,
+        entry,
+        options.config,
+        options.observer,
+      );
+      if (freshness.status !== "current") {
+        issues.push({
+          path,
+          status: freshness.status,
+          previousReason: entry.reason,
+          detail: freshness.detail,
+        });
+      }
+    }
+    if (issues.length > 0) return failure("stale-skipped", issues);
   }
 
   const termKeys = Object.keys(value.terms);
@@ -505,7 +673,15 @@ function normalizeSearchIndex(index: SearchIndex): SearchIndex {
   }
   const skipped: Record<string, SearchSkippedFile> = Object.create(null);
   for (const [path, entry] of Object.entries(index.skipped)) {
-    skipped[path] = { reason: entry.reason, size: entry.size };
+    skipped[path] = {
+      reason: entry.reason,
+      size: entry.size,
+      ...(entry.mtimeNs !== undefined ? { mtimeNs: entry.mtimeNs } : {}),
+      ...(entry.ctimeNs !== undefined ? { ctimeNs: entry.ctimeNs } : {}),
+      ...(entry.ino !== undefined ? { ino: entry.ino } : {}),
+      ...(entry.dev !== undefined ? { dev: entry.dev } : {}),
+      ...(entry.mode !== undefined ? { mode: entry.mode } : {}),
+    };
   }
   const terms: Record<string, Record<string, SearchPosting[]>> = Object.create(null);
   for (const [term, filesMap] of Object.entries(index.terms)) {
@@ -520,6 +696,7 @@ function normalizeSearchIndex(index: SearchIndex): SearchIndex {
   }
   return {
     version: index.version,
+    policyVersion: index.policyVersion,
     analyzerVersion: index.analyzerVersion,
     configHash: index.configHash,
     generatedAt: index.generatedAt,
@@ -543,6 +720,8 @@ export interface ReadSearchIndexOptions {
   projectIndex?: ProjectIndex | null;
   /** Compare search-only entries against current metadata (default true). */
   checkSearchOnlyFreshness?: boolean;
+  /** Compare skipped entries against current metadata (default true). */
+  checkSkippedFreshness?: boolean;
   observer?: FsObserver;
   onRead?: (bytes: number) => void;
 }
@@ -555,6 +734,8 @@ export interface SearchIndexReadResult {
     | "corrupt-json"
     | "index-too-large"
     | null;
+  /** Affected paths when skipped-entry metadata is stale or unverifiable. */
+  issues?: SkippedFileFreshnessIssue[];
 }
 
 function readProjectIndexForValidation(
@@ -623,9 +804,17 @@ export function readSearchIndexResult(
       config: options.config,
       projectIndex,
       root,
+      observer: options.observer,
       checkSearchOnlyFreshness: options.checkSearchOnlyFreshness,
+      checkSkippedFreshness: options.checkSkippedFreshness,
     });
-    if (!validated.ok) return { index: null, failure: validated.failure };
+    if (!validated.ok) {
+      return {
+        index: null,
+        failure: validated.failure,
+        ...(validated.issues ? { issues: validated.issues } : {}),
+      };
+    }
     return { index: validated.index, failure: null };
   } catch {
     return { index: null, failure: "missing" };
@@ -646,6 +835,21 @@ export function readSearchIndex(
 
 export function writeSearchIndex(root: string, index: SearchIndex): boolean {
   return writeGenerated(root, SEARCH_INDEX_PATH, JSON.stringify(index));
+}
+
+function sameSkippedEntry(
+  left: SearchSkippedFile,
+  right: SearchSkippedFile,
+): boolean {
+  return (
+    left.reason === right.reason &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs &&
+    left.ino === right.ino &&
+    left.dev === right.dev &&
+    left.mode === right.mode
+  );
 }
 
 function metadataFieldEqual(
@@ -869,7 +1073,11 @@ export class SearchIndexAccumulator {
     this.changed = true;
   }
 
-  skipFile(path: string, reason: SearchSkippedFile["reason"], size: number): void {
+  skipFile(
+    path: string,
+    reason: SearchSkippedFile["reason"],
+    metadata: SearchFileMetadata,
+  ): void {
     const hadPreviousFile = ownValue(this.previousFiles, path) !== undefined;
     if (hadPreviousFile) this.removePostings(path);
     const prevSkipped = this.previous ? ownValue(this.previous.skipped, path) : undefined;
@@ -881,15 +1089,23 @@ export class SearchIndexAccumulator {
       this.processedPaths.add(path);
       return;
     }
+    const entry: SearchSkippedFile = {
+      reason,
+      size: metadata.size,
+      ...(metadata.mtimeNs !== undefined ? { mtimeNs: metadata.mtimeNs } : {}),
+      ...(metadata.ctimeNs !== undefined ? { ctimeNs: metadata.ctimeNs } : {}),
+      ...(metadata.ino !== undefined ? { ino: metadata.ino } : {}),
+      ...(metadata.dev !== undefined ? { dev: metadata.dev } : {}),
+      ...(metadata.mode !== undefined ? { mode: metadata.mode } : {}),
+    };
     if (
       hadPreviousFile ||
       !prevSkipped ||
-      prevSkipped.reason !== reason ||
-      prevSkipped.size !== size
+      !sameSkippedEntry(prevSkipped, entry)
     ) {
       this.changed = true;
     }
-    this.skipped[path] = { reason, size };
+    this.skipped[path] = entry;
     this.processedPaths.add(path);
   }
 
@@ -922,6 +1138,7 @@ export class SearchIndexAccumulator {
         ? this.previous
         : {
             version: SEARCH_INDEX_SCHEMA_VERSION,
+            policyVersion: SEARCH_INDEX_POLICY_VERSION,
             analyzerVersion: SEARCH_ANALYZER_VERSION,
             configHash: this.configHash,
             generatedAt: new Date().toISOString(),
