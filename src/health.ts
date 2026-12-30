@@ -1,4 +1,5 @@
-import { isSecretPath } from "./security.js";
+import { isSecretPath, safeStatFile } from "./security.js";
+import { sameFileMetadata } from "./utils.js";
 import { getGitChangedFiles, getGitDiffSince, type ChangedFile, type ChangeStatus } from "./git.js";
 import type {
   Diagnostic,
@@ -91,6 +92,127 @@ function isSourceLike(path: string): boolean {
   if (/\.(md|mdx)$/i.test(p)) return false;
   if (isSecretPath(p)) return false;
   return true;
+}
+
+export interface StatusFreshness {
+  changedFiles: ChangedFile[];
+  /** Effective metadata-only verification states for persisted documents. */
+  states: Record<string, DocumentRecord["verification"]["state"]>;
+  /** Additional freshness reasons to show alongside persisted document reasons. */
+  reasons: Record<string, string[]>;
+}
+
+/**
+ * Lightweight read-only status freshness: uses persisted metadata, document
+ * source snapshots, and Git changes. It never scans the repository or reads
+ * source/document content.
+ */
+export function evaluateStatusFreshness(
+  root: string,
+  manifest: Manifest,
+  index: ProjectIndex,
+): StatusFreshness {
+  const changes = new Map<string, ChangedFile>();
+  const gitPaths = new Set<string>();
+
+  const addManifestChange = (path: string, status: ChangeStatus): void => {
+    if (!isSourceLike(path)) return;
+    const existing = changes.get(path);
+    if (!existing) {
+      changes.set(path, { path, status });
+      return;
+    }
+    if (status === "deleted" && existing.status !== "renamed") {
+      changes.set(path, { path, status });
+    }
+  };
+
+  const addGit = (gitChange: ChangedFile): void => {
+    if (gitChange.oldPath) gitPaths.add(gitChange.oldPath);
+    gitPaths.add(gitChange.path);
+    if (!isSourceLike(gitChange.path)) return;
+    const existing = changes.get(gitChange.path);
+    if (existing && existing.status === "renamed" && gitChange.status !== "renamed") return;
+    if (gitChange.status === "renamed") {
+      changes.set(gitChange.path, gitChange);
+      return;
+    }
+    if (!existing) changes.set(gitChange.path, gitChange);
+    else if (existing.status !== "renamed") changes.set(gitChange.path, gitChange);
+  };
+
+  for (const change of getGitChangedFiles(root)) addGit(change);
+  if (manifest.revision) {
+    for (const change of getGitDiffSince(root, manifest.revision)) addGit(change);
+  }
+
+  const states: StatusFreshness["states"] = {};
+  const reasons: StatusFreshness["reasons"] = {};
+
+  for (const doc of Object.values(manifest.documents)) {
+    const staleReasons: string[] = [];
+    if (gitPaths.has(doc.path)) staleReasons.push("document changed since last sync");
+    if (doc.documentMetadata) {
+      const stat = safeStatFile(root, doc.path);
+      if (!stat.ok) staleReasons.push("document metadata unavailable");
+      else if (!sameFileMetadata(doc.documentMetadata, stat.metadata)) {
+        staleReasons.push("document changed since last sync");
+      }
+    }
+
+    for (const source of doc.sources) {
+      let sourceChanged = false;
+      if (gitPaths.has(source)) {
+        sourceChanged = true;
+        staleReasons.push(`${source} changed`);
+      }
+      const indexedHash = index.files[source]?.hash;
+      if (
+        indexedHash &&
+        doc.sourceFingerprints[source] &&
+        indexedHash !== doc.sourceFingerprints[source]
+      ) {
+        sourceChanged = true;
+        staleReasons.push(`${source} changed`);
+      }
+      const snapshot = doc.sourceMetadata?.[source];
+      if (snapshot) {
+        const stat = safeStatFile(root, source);
+        if (!stat.ok) {
+          staleReasons.push(
+            stat.reason === "missing"
+              ? `${source} removed`
+              : `${source} unreadable`,
+          );
+          if (stat.reason === "missing") addManifestChange(source, "deleted");
+          sourceChanged = true;
+        } else if (!sameFileMetadata(snapshot, stat.metadata)) {
+          sourceChanged = true;
+          staleReasons.push(`${source} changed`);
+          addManifestChange(source, "modified");
+        }
+      }
+      if (sourceChanged) addManifestChange(source, "modified");
+    }
+
+    const uniqueReasons = [...new Set(staleReasons)];
+    let state = doc.verification.state;
+    if (state === "verified" && uniqueReasons.length > 0) state = "needs-review";
+    states[doc.path] = state;
+    if (uniqueReasons.length > 0) reasons[doc.path] = uniqueReasons;
+  }
+
+  const statusOrder: Record<ChangeStatus, number> = {
+    renamed: 0,
+    deleted: 1,
+    added: 2,
+    modified: 3,
+  };
+  const changedFiles = [...changes.values()].sort(
+    (a, b) =>
+      statusOrder[a.status] - statusOrder[b.status] || a.path.localeCompare(b.path),
+  );
+  return { changedFiles, states, reasons };
 }
 
 export function collectChangedFiles(
@@ -216,7 +338,11 @@ export function buildStatusReport(
   manifest: Manifest,
   index: ProjectIndex,
   changedFiles: ChangedFile[],
-  opts: { initialized?: boolean; diagnostics?: Diagnostic[] } = {},
+  opts: {
+    initialized?: boolean;
+    diagnostics?: Diagnostic[];
+    documentReasons?: Record<string, string[]>;
+  } = {},
 ): StatusReport {
   const docs = Object.values(manifest.documents);
   const count = (state: DocumentRecord["verification"]["state"]) =>
@@ -238,7 +364,12 @@ export function buildStatusReport(
     .map((d) => ({
       path: d.path,
       state: d.verification.state,
-      reasons: documentReasons(d, index),
+      reasons: [
+        ...new Set([
+          ...documentReasons(d, index),
+          ...(opts.documentReasons?.[d.path] ?? []),
+        ]),
+      ],
       issues: d.structural.issues.map((i) => i.message),
     }))
     .sort((a, b) => a.path.localeCompare(b.path));

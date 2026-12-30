@@ -9,6 +9,7 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 
+import { loadConfig } from "../src/config.ts";
 import { buildContext } from "../src/context.ts";
 import { loadManifest, loadManifestDetailed } from "../src/documents.ts";
 import { buildIndex, buildIndexWithSearch, readIndex, readIndexDetailed } from "../src/indexer.ts";
@@ -16,7 +17,11 @@ import { initService } from "../src/init.ts";
 import { acquireRepoLock, withRepoLock } from "../src/lock.ts";
 import { MAX_METADATA_BYTES } from "../src/limits.ts";
 import { readDocument } from "../src/read.ts";
-import { clearSearchIndexReadCache } from "../src/search-index.ts";
+import {
+  MAX_VALIDATED_SEARCH_INDEX_CACHE_ENTRIES,
+  clearSearchIndexReadCache,
+  readSearchIndexResult,
+} from "../src/search-index.ts";
 import { indexService, reviewService, statusService, syncService } from "../src/sync.ts";
 import { formatStatusReport } from "../src/health.ts";
 import { sha256 } from "../src/utils.ts";
@@ -571,6 +576,235 @@ test("stale-lock cleanup is serialized so a concurrent cleaner cannot remove a l
     if (releaseB) (releaseB as () => void)();
     if (releaseA) (releaseA as () => void)();
     cleanupTemp(cwd);
+  }
+});
+
+test("status on an uninitialized large repo returns without scanning or reading files", () => {
+  const cwd = makeTempRepo();
+  const originalReaddirSync = fs.readdirSync;
+  const originalOpenSync = fs.openSync;
+  try {
+    const files: Record<string, string> = {
+      "package.json": JSON.stringify({ name: "uninitialized-large-fixture" }),
+    };
+    for (let i = 0; i < 80; i++) {
+      files[`src/bulk/file${i}.ts`] = `export const bulk${i} = ${i};\n`;
+    }
+    writeFiles(cwd, files);
+    let readdirCalls = 0;
+    let openCalls = 0;
+    fs.readdirSync = ((...args: unknown[]) => {
+      readdirCalls++;
+      return (originalReaddirSync as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.readdirSync;
+    fs.openSync = ((...args: unknown[]) => {
+      openCalls++;
+      return (originalOpenSync as (...a: unknown[]) => number)(...args);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    let snapshot: ReturnType<typeof statusService> | undefined;
+    try {
+      snapshot = statusService(cwd);
+    } finally {
+      fs.readdirSync = originalReaddirSync;
+      fs.openSync = originalOpenSync;
+      syncBuiltinESMExports();
+    }
+    assert.ok(snapshot);
+    assert.equal(readdirCalls, 0);
+    assert.equal(openCalls, 0);
+    assert.equal(snapshot.report.initialized, false);
+    assert.equal(Object.keys(snapshot.index.files).length, 0);
+    assert.equal(Object.keys(snapshot.manifest.documents).length, 0);
+    assert.deepEqual(snapshot.changedFiles, []);
+    assert.equal(existsSync(join(cwd, ".docgraph")), false);
+  } finally {
+    fs.readdirSync = originalReaddirSync;
+    fs.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    cleanupTemp(cwd);
+  }
+});
+
+test("status uses persisted metadata only on large repos and detects referenced source changes", () => {
+  const cwd = makeTempRepo();
+  const originalReaddirSync = fs.readdirSync;
+  const originalOpenSync = fs.openSync;
+  try {
+    writeAuthFixture(cwd);
+    const extras: Record<string, string> = {};
+    for (let i = 0; i < 64; i++) {
+      extras[`src/bulk/file${i}.ts`] = `export const bulk${i} = ${i};\n`;
+    }
+    writeFiles(cwd, extras);
+    initService(cwd);
+    reviewService(cwd, ["docs/OVERVIEW.md"]);
+    writeFiles(cwd, {
+      "src/auth/auth.service.ts": "export class AuthService { changedAfterReview = true; }\n",
+    });
+
+    let readdirCalls = 0;
+    const opened: string[] = [];
+    fs.readdirSync = ((...args: unknown[]) => {
+      readdirCalls++;
+      return (originalReaddirSync as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.readdirSync;
+    fs.openSync = ((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+      opened.push(String(path));
+      return (originalOpenSync as (...a: unknown[]) => number)(path, ...args);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    let snapshot: ReturnType<typeof statusService> | undefined;
+    try {
+      snapshot = statusService(cwd);
+    } finally {
+      fs.readdirSync = originalReaddirSync;
+      fs.openSync = originalOpenSync;
+      syncBuiltinESMExports();
+    }
+    assert.ok(snapshot);
+    assert.equal(readdirCalls, 0);
+    assert.ok(opened.length > 0);
+    assert.ok(
+      opened.every(
+        (p) =>
+          p.endsWith(join(".docgraph", "index.json")) ||
+          p.endsWith(join(".docgraph", "manifest.json")),
+      ),
+      `unexpected status file opens: ${opened.join(", ")}`,
+    );
+    assert.ok(opened.some((p) => p.endsWith(join(".docgraph", "index.json"))));
+    assert.ok(opened.some((p) => p.endsWith(join(".docgraph", "manifest.json"))));
+    assert.ok(!opened.some((p) => p.includes("search-index.json")));
+    assert.ok(!opened.some((p) => p.includes("config.json")));
+    assert.equal(snapshot.report.diagnostics.length, 0);
+    assert.ok(
+      snapshot.report.changedFiles.some(
+        (c) => c.path === "src/auth/auth.service.ts" && c.status === "modified",
+      ),
+    );
+    assert.equal(snapshot.report.documents.needsReview, 1);
+    assert.equal(snapshot.report.documents.verified, 0);
+    const attention = snapshot.report.needsAttention.find(
+      (d) => d.path === "docs/OVERVIEW.md",
+    );
+    assert.ok(attention);
+    assert.equal(attention.state, "needs-review");
+    assert.ok(attention.reasons.some((r) => r.includes("auth.service.ts changed")));
+    assert.ok(snapshot.report.index.files > 60);
+  } finally {
+    fs.readdirSync = originalReaddirSync;
+    fs.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    cleanupTemp(cwd);
+  }
+});
+
+test("status reports corrupt persisted metadata without rebuilding or writing", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    const indexPath = join(cwd, ".docgraph", "index.json");
+    writeFileSync(indexPath, "{bad json");
+    const snapshot = statusService(cwd);
+    assert.equal(snapshot.report.initialized, true);
+    assert.ok(
+      snapshot.report.diagnostics.some(
+        (d) => d.kind === "index-corrupt-json" && d.path === ".docgraph/index.json",
+      ),
+    );
+    assert.equal(readFileSync(indexPath, "utf-8"), "{bad json");
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("validated search-index cache is bounded and evicts the least-recently-used root", () => {
+  const roots: string[] = [];
+  const originalOpenSync = fs.openSync;
+  try {
+    clearSearchIndexReadCache();
+    const entries: Array<{
+      root: string;
+      index: NonNullable<ReturnType<typeof readIndex> >;
+      config: ReturnType<typeof loadConfig>;
+      key: string;
+    }> = [];
+    for (let i = 0; i <= MAX_VALIDATED_SEARCH_INDEX_CACHE_ENTRIES; i++) {
+      const cwd = makeTempRepo();
+      roots.push(cwd);
+      writeFiles(cwd, {
+        "package.json": JSON.stringify({ name: `cache-root-${i}` }),
+        "src/a.ts": `export const cachedRoot${i} = ${i};\n`,
+      });
+      buildIndex(cwd, { write: true });
+      const loaded = readIndexDetailed(cwd);
+      assert.ok(loaded.index);
+      assert.ok(loaded.contentHash);
+      entries.push({
+        root: cwd,
+        index: loaded.index,
+        config: loadConfig(cwd),
+        key: loaded.contentHash,
+      });
+    }
+
+    const opensByRoot = new Map<string, number>();
+    fs.openSync = ((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+      const opened = String(path);
+      for (const root of roots) {
+        if (opened.startsWith(root) && opened.endsWith("search-index.json")) {
+          opensByRoot.set(root, (opensByRoot.get(root) ?? 0) + 1);
+        }
+      }
+      return (originalOpenSync as (...a: unknown[]) => number)(path, ...args);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    try {
+      for (const entry of entries) {
+        const read = readSearchIndexResult(entry.root, {
+          config: entry.config,
+          projectIndex: entry.index,
+          projectIndexKey: entry.key,
+        });
+        assert.ok(read.index);
+      }
+      const first = entries[0]!;
+      const last = entries[entries.length - 1]!;
+      const firstOpens = opensByRoot.get(first.root) ?? 0;
+      const reloadedFirst = readSearchIndexResult(first.root, {
+        config: first.config,
+        projectIndex: first.index,
+        projectIndexKey: first.key,
+      });
+      assert.ok(reloadedFirst.index);
+      assert.equal(
+        opensByRoot.get(first.root) ?? 0,
+        firstOpens + 1,
+        "evicted oldest root must be re-read",
+      );
+      const lastOpens = opensByRoot.get(last.root) ?? 0;
+      const cachedLast = readSearchIndexResult(last.root, {
+        config: last.config,
+        projectIndex: last.index,
+        projectIndexKey: last.key,
+      });
+      assert.ok(cachedLast.index);
+      assert.equal(
+        opensByRoot.get(last.root) ?? 0,
+        lastOpens,
+        "most recently used root must remain cached",
+      );
+    } finally {
+      fs.openSync = originalOpenSync;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    clearSearchIndexReadCache();
+    fs.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    for (const root of roots) cleanupTemp(root);
   }
 });
 

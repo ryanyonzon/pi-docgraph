@@ -9,10 +9,30 @@ import {
 } from "./documents.js";
 import { buildIndexWithSearch, readIndexDetailed, writeIndex } from "./indexer.js";
 import { withRepoLock } from "./lock.js";
-import { writeSearchIndex, type SearchIndex } from "./search-index.js";
+import {
+  SEARCH_ANALYZER_VERSION,
+  SEARCH_INDEX_POLICY_VERSION,
+  SEARCH_INDEX_SCHEMA_VERSION,
+  writeSearchIndex,
+  type SearchIndex,
+} from "./search-index.js";
 import { safeExists } from "./security.js";
-import { buildStatusReport, collectChangedFiles, type StatusReport } from "./health.js";
-import type { Diagnostic, Manifest, ProjectIndex } from "./types.js";
+import {
+  buildStatusReport,
+  collectChangedFiles,
+  evaluateStatusFreshness,
+  type StatusReport,
+} from "./health.js";
+import {
+  INDEX_VERSION,
+  MANIFEST_VERSION,
+  METADATA_CACHE_VERSION,
+  type Diagnostic,
+  type IndexingStats,
+  type Manifest,
+  type ProjectIndex,
+  type SearchIndexingStats,
+} from "./types.js";
 
 function missingPersistenceError(kind: "index" | "manifest"): Error {
   return new Error(
@@ -167,8 +187,196 @@ export function indexService(root: string, opts: { force?: boolean } = {}): Work
   });
 }
 
+function zeroSearchIndexingStats(): SearchIndexingStats {
+  return {
+    searchableFiles: 0,
+    filesIndexed: 0,
+    filesReused: 0,
+    filesRemoved: 0,
+    filesSkipped: 0,
+    bytesProcessed: 0,
+    sourceReads: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    indexReads: 0,
+    indexBytesRead: 0,
+    totalFiles: 0,
+    totalTerms: 0,
+    durationMs: 0,
+  };
+}
+
+function zeroIndexingStats(): IndexingStats {
+  return {
+    discoveredFiles: 0,
+    files: 0,
+    sourceFiles: 0,
+    testFiles: 0,
+    symbols: 0,
+    parsedFiles: 0,
+    astParses: 0,
+    reusedFiles: 0,
+    filesRead: 0,
+    bytesRead: 0,
+    fingerprintReads: 0,
+    filesHashed: 0,
+    metadataCacheHits: 0,
+    metadataCacheMisses: 0,
+    packageMetadataReads: 0,
+    packageMetadataCacheHits: 0,
+    packageMetadataCacheMisses: 0,
+    workspaceConfigReads: 0,
+    workspaceConfigCacheHits: 0,
+    workspaceConfigCacheMisses: 0,
+    configReads: 0,
+    configCacheHits: 0,
+    configCacheMisses: 0,
+    indexCacheReads: 0,
+    indexCacheBytesRead: 0,
+    ancillaryContentReads: 0,
+    ancillaryBytesRead: 0,
+    filesystemStatOperations: 0,
+    directoryEntriesRead: 0,
+    skippedAnalysisFiles: 0,
+    durationMs: 0,
+    search: zeroSearchIndexingStats(),
+  };
+}
+
+function emptyStatusIndex(generatedAt: string): ProjectIndex {
+  return {
+    version: INDEX_VERSION,
+    generatedAt,
+    gitRevision: null,
+    configHash: "",
+    metadataCache: {
+      version: METADATA_CACHE_VERSION,
+      packages: {},
+      workspaceConfig: null,
+      ignoreFile: null,
+      ignoreFiles: [],
+      configFile: null,
+    },
+    project: {
+      name: null,
+      version: null,
+      description: null,
+      workspaces: [],
+      packages: [],
+    },
+    stack: {
+      languages: [],
+      frameworks: [],
+      runtime: null,
+      packageManager: null,
+      dependencies: [],
+      devDependencies: [],
+      commands: {},
+      configFiles: [],
+    },
+    directories: [],
+    entryPoints: [],
+    importantFiles: [],
+    files: {},
+    dependencies: { internal: [] },
+    routes: [],
+    envVars: {},
+    models: [],
+    tests: [],
+    stats: zeroIndexingStats(),
+  };
+}
+
+function emptyStatusManifest(generatedAt: string): Manifest {
+  return {
+    version: MANIFEST_VERSION,
+    generatedAt,
+    revision: null,
+    documents: {},
+  };
+}
+
+function emptyStatusSearchIndex(generatedAt: string): SearchIndex {
+  return {
+    version: SEARCH_INDEX_SCHEMA_VERSION,
+    policyVersion: SEARCH_INDEX_POLICY_VERSION,
+    analyzerVersion: SEARCH_ANALYZER_VERSION,
+    configHash: "",
+    generatedAt,
+    files: {},
+    skipped: {},
+    terms: {},
+  };
+}
+
+/**
+ * Read-only, lightweight status path: uninitialized repos return immediately
+ * without scanning; initialized repos use persisted index/manifest metadata,
+ * metadata-only document/source probes, and Git changes, without rebuilding
+ * the repository index or manifest or reading source/document content.
+ */
 export function statusService(root: string): WorkspaceSnapshot {
-  return refreshWorkspace(root, { write: false });
+  const generatedAt = new Date().toISOString();
+  if (!isInitialized(root)) {
+    const index = emptyStatusIndex(generatedAt);
+    const manifest = emptyStatusManifest(generatedAt);
+    const report = buildStatusReport(manifest, index, [], { initialized: false });
+    return {
+      index,
+      manifest,
+      oldIndex: null,
+      changedFiles: [],
+      report,
+      searchIndex: emptyStatusSearchIndex(generatedAt),
+      searchChanged: false,
+    };
+  }
+
+  const indexLoad = readIndexDetailed(root);
+  const manifestLoad = loadManifestDetailed(root);
+  const diagnostics: Diagnostic[] = [];
+  if (indexLoad.failure && indexLoad.failure !== "missing") {
+    diagnostics.push({
+      kind: `index-${indexLoad.failure}`,
+      path: INDEX_PATH,
+      message: `Persisted index could not be used (${indexLoad.failure}); run docgraph_sync or docgraph_init to rebuild it.`,
+    });
+  }
+  if (manifestLoad.failure && manifestLoad.failure !== "missing") {
+    diagnostics.push({
+      kind: `manifest-${manifestLoad.failure}`,
+      path: MANIFEST_PATH,
+      message: `Persisted manifest could not be used (${manifestLoad.failure}); run docgraph_sync or docgraph_init to rebuild it.`,
+    });
+  }
+
+  const index = indexLoad.index ?? emptyStatusIndex(generatedAt);
+  const baseManifest = manifestLoad.manifest ?? emptyStatusManifest(generatedAt);
+  const freshness = evaluateStatusFreshness(root, baseManifest, index);
+  const documents: Manifest["documents"] = {};
+  for (const [path, doc] of Object.entries(baseManifest.documents)) {
+    const state = freshness.states[path] ?? doc.verification.state;
+    documents[path] =
+      state === doc.verification.state
+        ? doc
+        : { ...doc, verification: { ...doc.verification, state } };
+  }
+  const manifest: Manifest = { ...baseManifest, documents };
+  const report = buildStatusReport(manifest, index, freshness.changedFiles, {
+    initialized: true,
+    diagnostics,
+    documentReasons: freshness.reasons,
+  });
+
+  return {
+    index,
+    manifest,
+    oldIndex: indexLoad.index,
+    changedFiles: freshness.changedFiles,
+    report,
+    searchIndex: emptyStatusSearchIndex(generatedAt),
+    searchChanged: false,
+  };
 }
 
 export interface ReviewResult {

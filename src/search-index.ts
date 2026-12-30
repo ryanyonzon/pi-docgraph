@@ -42,6 +42,8 @@ export const SEARCH_INDEX_POLICY_VERSION = 1;
 export const SEARCH_ANALYZER_VERSION = "2";
 
 export const MAX_SEARCH_INDEX_BYTES = 256 * 1024 * 1024;
+/** Bound in-memory validated search indexes retained across repositories. */
+export const MAX_VALIDATED_SEARCH_INDEX_CACHE_ENTRIES = 8;
 const MAX_SEARCH_FILES = 500_000;
 const MAX_SKIPPED_FILES = 500_000;
 const MAX_SEARCH_TERMS = 2_000_000;
@@ -776,6 +778,20 @@ export function clearSearchIndexReadCache(): void {
   validatedSearchIndexCache.clear();
 }
 
+/** Insert/refresh an LRU entry and evict the oldest roots beyond the bound. */
+function setValidatedSearchIndexCache(
+  root: string,
+  entry: ValidatedSearchIndexCacheEntry,
+): void {
+  validatedSearchIndexCache.delete(root);
+  validatedSearchIndexCache.set(root, entry);
+  while (validatedSearchIndexCache.size > MAX_VALIDATED_SEARCH_INDEX_CACHE_ENTRIES) {
+    const oldest = validatedSearchIndexCache.keys().next().value;
+    if (oldest === undefined) break;
+    validatedSearchIndexCache.delete(oldest);
+  }
+}
+
 function cachedSearchFreshnessValid(
   index: SearchIndex,
   root: string,
@@ -824,6 +840,9 @@ export function readSearchIndexResult(
           cached.projectConfigHash === (options.projectIndex?.configHash ?? "") &&
           cachedSearchFreshnessValid(cached.index, root, cached.config, options.observer);
         if (matches) {
+          // Refresh LRU position on a validated cache hit.
+          validatedSearchIndexCache.delete(cacheRoot);
+          validatedSearchIndexCache.set(cacheRoot, cached);
           return { index: cached.index, failure: null };
         }
         validatedSearchIndexCache.delete(cacheRoot);
@@ -892,7 +911,7 @@ export function readSearchIndexResult(
       options.projectIndex &&
       read.metadata
     ) {
-      validatedSearchIndexCache.set(cacheRoot, {
+      setValidatedSearchIndexCache(cacheRoot, {
         searchMetadata: read.metadata,
         configKey,
         projectConfigHash: options.projectIndex.configHash ?? "",
