@@ -234,7 +234,10 @@ export interface IndexMetadataCache {
   version: number;
   packages: Record<string, CachedPackageMetadata>;
   workspaceConfig: CachedWorkspaceConfig | null;
+  /** Root .gitignore cache entry (legacy field retained for compatibility). */
   ignoreFile: CachedIgnoreFile | null;
+  /** All validated ignore files (root/nested .gitignore and repo excludes). */
+  ignoreFiles?: CachedIgnoreFile[];
   configFile: CachedConfigFile | null;
 }
 

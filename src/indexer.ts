@@ -511,11 +511,12 @@ export function buildIndexWithSearch(
     exclude: config.exclude,
     observer,
     ignoreCache: metadataCache?.ignoreFile ?? null,
+    ignoreCaches: metadataCache?.ignoreFiles ?? null,
   });
   const scanned = scanResult.files;
-  if (scanResult.ignoreFileStats.read) stats.configReads++;
-  if (scanResult.ignoreFileStats.cacheHit) stats.configCacheHits++;
-  if (scanResult.ignoreFileStats.cacheMiss) stats.configCacheMisses++;
+  stats.configReads += scanResult.ignoreFileStats.reads;
+  stats.configCacheHits += scanResult.ignoreFileStats.cacheHits;
+  stats.configCacheMisses += scanResult.ignoreFileStats.cacheMisses;
   stats.ancillaryBytesRead += scanResult.ignoreFileStats.bytesRead;
 
   const allPaths = new Set(scanned.map((f) => f.path));
@@ -922,6 +923,7 @@ export function buildIndexWithSearch(
     packages: packageCacheOut,
     workspaceConfig: workspaceConfigCache,
     ignoreFile: scanResult.ignoreFileCache,
+    ignoreFiles: scanResult.ignoreFilesCache,
     configFile: configLoad.cache,
   };
 

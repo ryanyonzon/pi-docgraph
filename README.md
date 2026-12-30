@@ -166,7 +166,7 @@ Optional `.docgraph/config.json`:
 }
 ```
 
-Exclusions are gitignore-style patterns applied in addition to `.gitignore`. `indexing.maxAnalysisBytes` controls the AST analysis limit; larger files are still fingerprinted via streaming hashes and tracked without symbols.
+Exclusions are gitignore-style patterns applied in addition to Git ignore rules. Discovery honors root and nested `.gitignore` files, negation patterns, directory patterns/pattern precedence, and repository-specific `.git/info/exclude` rules. In Git worktree roots, discovery uses Git's native ignore engine (`git check-ignore`); when Git is unavailable or the directory is not a Git worktree, a deterministic built-in gitignore-compatible matcher is used. Configured exclusions and secret/binary/symlink safety rules always take precedence. `indexing.maxAnalysisBytes` controls the AST analysis limit; larger files are still fingerprinted via streaming hashes and tracked without symbols.
 
 ## Verification states
 
@@ -183,7 +183,7 @@ Structural validation (file existence, symbols, links, fingerprints, index integ
 
 `docgraph_context` performs deterministic **lexical** source-content search, not semantic search. When existing structural retrieval (file/symbol/module/route/model/env/docs metadata) is insufficient, it consults the local `.docgraph/search-index.json` inverted index and returns exact repository-relative paths plus line ranges, match type, associated symbol when available, and a short retrieval reason.
 
-- Content: existing indexed code/config files plus explicit text implementation extensions (`.sql`, `.json`, `.yaml`, `.yml`, `.toml`, shell scripts); markdown docs remain in the manifest, and the scanner's gitignore/exclusion/secret/binary/symlink rules apply before content is considered.
+- Content: existing indexed code/config files plus explicit text implementation extensions (`.sql`, `.json`, `.yaml`, `.yml`, `.toml`, shell scripts); markdown docs remain in the manifest, and the scanner's root/nested gitignore, repository-exclude, config-exclusion, secret/binary/symlink rules apply before content is considered.
 - Tokenization: case-insensitive camelCase/PascalCase/snake_case/kebab-case/acronym splitting with a small conservative stopword list. Negation/exclusion terms (`not`, `no`, `never`, `without`, `except`, `only`) are preserved. No stemmer, NLP, embeddings, or LLM.
 - Inline secret protection: deterministic pattern-based sanitization removes recognized provider tokens, sensitive assignment values (JSON/YAML/TOML/env/code), authorization headers/schemes, URL credentials and sensitive query parameters, and multiline PEM private-key blocks before tokenization. Line structure is preserved and original source files are never modified. This is pattern-based protection, not a comprehensive secret scanner; ordinary identifiers, UUIDs, commit hashes, checksums, and configuration values are preserved.
 - Ranking: deterministic BM25-style term scoring with query-term coverage, exact phrase/identifier bonuses, exact symbol and path bonuses, test-file down-weighting, and stable score/path/line tie-breaking. Noise filtering requires multiple query terms, minimum coverage/score, and bounded results/snippets with overlapping ranges merged.
@@ -241,7 +241,7 @@ Runtime metrics (where practical) record: tool response size/token estimates, co
 - Secrets and credential files (`.env*` except examples, keys, certificates, credential files, `.aws`/`.ssh`) are excluded from discovery, structural indexing, and source-content search indexing.
 - Inline source content is sanitized in memory before search tokenization to remove recognized credential patterns and private-key blocks; this is deterministic pattern-based protection, not comprehensive secret scanning.
 - Only environment variable **names** are indexed, never values.
-- `.gitignore` and configured exclusions are respected; symlinked directories are not followed; binaries and lockfiles are skipped.
+- Root and nested `.gitignore` files, `.git/info/exclude`, and configured exclusions are respected (with Git `check-ignore` semantics preferred when available and a deterministic fallback otherwise); symlinked directories are not followed; binaries and lockfiles are skipped.
 - Streaming file hashing uses the same containment, symlink, secret, and binary checks as normal reads.
 - Unsupported languages get file-level discovery only; no misleading symbol parsing.
 

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -222,6 +222,44 @@ function gitRootMatches(root: string, topLevel: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** True when `root` is the top-level worktree of a Git repository. */
+export function isGitWorktreeRoot(root: string): boolean {
+  const top = git(root, ["rev-parse", "--show-toplevel"]);
+  return top !== null && top.trim().length > 0 && gitRootMatches(root, top);
+}
+
+/**
+ * Ask Git which repository-relative paths are ignored. Uses Git's native
+ * ignore engine (root/nested .gitignore, info/exclude, global excludes, and
+ * negation/precedence rules). Returns null when Git cannot answer so callers
+ * can use the deterministic fallback matcher.
+ */
+export function getGitIgnoredPaths(root: string, paths: string[]): Set<string> | null {
+  if (paths.length === 0) return new Set();
+  const input = `${paths.join("\0")}\0`;
+  let result;
+  try {
+    result = spawnSync("git", ["check-ignore", "--stdin", "-z"], {
+      cwd: root,
+      input,
+      encoding: "utf-8",
+      maxBuffer: Math.max(1024 * 1024, input.length * 4),
+      timeout: 15_000,
+    });
+  } catch {
+    return null;
+  }
+  if (result.error) return null;
+  // Git exits 0 when at least one path is ignored and 1 when none are.
+  if (result.status !== 0 && result.status !== 1) return null;
+  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  const ignored = new Set<string>();
+  for (const token of stdout.split("\0")) {
+    if (token) ignored.add(token);
+  }
+  return ignored;
 }
 
 export interface GitChangeSet {

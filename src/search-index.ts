@@ -2,9 +2,10 @@ import { INDEX_PATH, SEARCH_INDEX_PATH } from "./config.js";
 import { isIndexable, isSearchablePath } from "./file-policy.js";
 import {
   DEFAULT_EXCLUDED_DIRS,
+  ignoreRulesFromCachedFiles,
   isBinaryOrSkipped,
   isIgnored,
-  parseIgnoreLines,
+  type IgnoreRule,
 } from "./scan.js";
 import {
   isBinaryPath,
@@ -250,7 +251,7 @@ function failure(f: SearchIndexValidationFailure): DetailedValidation {
 
 function validateSearchPath(
   path: string,
-  ignoreRules: ReturnType<typeof parseIgnoreLines>,
+  ignoreRules: IgnoreRule[],
 ): boolean {
   const validated = validateRepoRelativePath(path);
   if (!validated.ok || validated.path !== path) return false;
@@ -267,10 +268,6 @@ function validateSearchPath(
   const segments = path.split("/");
   if (segments.some((segment) => DEFAULT_EXCLUDED_DIRS.has(segment))) return false;
   if (isIgnored(path, false, ignoreRules)) return false;
-  for (let i = 1; i < segments.length; i++) {
-    const dir = segments.slice(0, i).join("/");
-    if (isIgnored(dir, true, ignoreRules)) return false;
-  }
   return true;
 }
 
@@ -302,10 +299,16 @@ function validateSearchIndexDetailed(
     return failure("invalid-schema");
   }
 
-  const ignoreRules = [
-    ...parseIgnoreLines(options.projectIndex?.metadataCache?.ignoreFile?.lines ?? []),
-    ...parseIgnoreLines(options.config?.exclude ?? []),
+  const cachedIgnoreFiles = [
+    ...(options.projectIndex?.metadataCache?.ignoreFiles ?? []),
+    ...(options.projectIndex?.metadataCache?.ignoreFile
+      ? [options.projectIndex.metadataCache.ignoreFile]
+      : []),
   ];
+  const ignoreRules = ignoreRulesFromCachedFiles(
+    cachedIgnoreFiles,
+    options.config?.exclude ?? [],
+  );
 
   const fileKeys = Object.keys(value.files);
   if (fileKeys.length > MAX_SEARCH_FILES) return failure("limits-exceeded");
