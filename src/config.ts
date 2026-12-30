@@ -27,6 +27,9 @@ export const DEFAULT_CONFIG: DocgraphConfig = {
   indexing: {
     maxAnalysisBytes: 512_000,
   },
+  metrics: {
+    enabled: false,
+  },
 };
 
 function cloneDefaultConfig(): DocgraphConfig {
@@ -35,6 +38,7 @@ function cloneDefaultConfig(): DocgraphConfig {
     context: { ...DEFAULT_CONFIG.context },
     exclude: [],
     indexing: { ...DEFAULT_CONFIG.indexing },
+    metrics: { ...DEFAULT_CONFIG.metrics },
   };
 }
 
@@ -73,6 +77,9 @@ function parseConfig(raw: string): DocgraphConfig {
           DEFAULT_CONFIG.indexing.maxAnalysisBytes,
         ),
       },
+      metrics: {
+        enabled: parsed.metrics?.enabled === true,
+      },
     };
   } catch {
     return cloneDefaultConfig();
@@ -85,6 +92,7 @@ function cloneConfig(config: DocgraphConfig): DocgraphConfig {
     context: { ...config.context },
     exclude: [...config.exclude],
     indexing: { ...config.indexing },
+    metrics: { ...config.metrics },
   };
 }
 

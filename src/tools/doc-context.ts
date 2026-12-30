@@ -66,16 +66,24 @@ export function registerDocgraphContext(pi: ExtensionAPI): void {
           budget: p.budget,
           budgetMode: p.budgetMode,
         });
-        recordMetricSafe(ctx.cwd, {
-          kind: "tool",
-          tool: CONTEXT_TOOL.name,
-          action: "context",
-          key: hashKey(p.query.trim().toLowerCase()),
-          responseText: result.text,
-          latencyMs: Date.now() - started,
-          budget: result.budget,
-          cacheHit: true,
-        });
+        recordMetricSafe(
+          ctx.cwd,
+          {
+            kind: "tool",
+            tool: CONTEXT_TOOL.name,
+            action: "context",
+            key: hashKey(p.query.trim().toLowerCase()),
+            responseText: result.text,
+            latencyMs: Date.now() - started,
+            budget: result.requestedBudget,
+            budgetMode: result.budgetMode,
+            overBudget: result.overBudget,
+            omitted: result.omitted,
+            omittedChars: result.omittedChars,
+            cacheHit: true,
+          },
+          { enabled: config.metrics.enabled },
+        );
         return {
           content: [{ type: "text", text: result.text }],
           details: {

@@ -122,6 +122,10 @@ export interface DocgraphConfig {
     /** Files larger than this are fingerprinted without AST analysis. */
     maxAnalysisBytes: number;
   };
+  metrics: {
+    /** Opt-in local usage metrics. Disabled by default; no metrics writes when false. */
+    enabled: boolean;
+  };
 }
 
 // ── Codebase index ────────────────────────────────────────────────────

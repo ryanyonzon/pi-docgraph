@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { loadConfig } from "../config.js";
 import { recordMetricSafe } from "../metrics.js";
 import { isInitialized } from "../sync.js";
 import { INITIALIZED_INJECTION, UNINITIALIZED_INJECTION } from "./injection.js";
@@ -21,11 +22,16 @@ export function registerEvents(pi: ExtensionAPI): void {
     const initialized = isInitialized(ctx.cwd);
     const injection = initialized ? INITIALIZED_INJECTION : UNINITIALIZED_INJECTION;
     if (initialized) {
-      recordMetricSafe(ctx.cwd, {
-        kind: "context_injection",
-        tool: "before_agent_start",
-        responseText: injection,
-      });
+      const config = loadConfig(ctx.cwd);
+      recordMetricSafe(
+        ctx.cwd,
+        {
+          kind: "context_injection",
+          tool: "before_agent_start",
+          responseText: injection,
+        },
+        { enabled: config.metrics.enabled },
+      );
     }
     return {
       systemPrompt: (event.systemPrompt ?? "") + "\n\n" + injection,

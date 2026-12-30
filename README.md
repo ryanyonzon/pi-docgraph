@@ -122,7 +122,7 @@ project/
     ├── index.json
     ├── search-index.json
     ├── manifest.json
-    └── metrics.json   (runtime measurement, optional)
+    └── metrics.json   (opt-in runtime metrics; created only when metrics.enabled is true)
 ```
 
 `docgraph_init` creates only missing minimal docs (`README.md`, `AGENTS.md`, and a code-grounded `docs/OVERVIEW.md` when source files exist). It does not generate SPEC, ROADMAP, BACKLOG, DESIGN, API, or ticket files.
@@ -162,6 +162,9 @@ Optional `.docgraph/config.json`:
   "exclude": ["dist", "generated"],
   "indexing": {
     "maxAnalysisBytes": 512000
+  },
+  "metrics": {
+    "enabled": false
   }
 }
 ```
@@ -232,7 +235,7 @@ Estimates are never reported as tokenizer measurements.
 
 `npm run benchmark:index` runs an indexing benchmark over clearly labelled synthetic fixtures (default 52 and 200 files; pass `-- --files 52,200,1000,10000` for larger opt-in sizes). Each scenario (initial, unchanged, single/multiple-file modification, first dirty index, repeated dirty working tree, commit transition, post-commit unchanged, deletion, rename, large file) runs warm-up plus repeated iterations and reports min/median/p95/max elapsed time alongside per-iteration operation counts from the index and search-index statistics. These are synthetic-fixture measurements, not general claims about arbitrary repositories.
 
-Runtime metrics (where practical) record: tool response size/token estimates, context injection size, latency, cache hits/misses, repeated reads, and recovery reads. Events are bounded and never store source or secret values.
+Runtime metrics are opt-in (`metrics.enabled`, disabled by default). When disabled, no metrics file is created or written and no metrics calculations or metrics-file reads occur. When enabled, local metrics record tool invocation/response estimates, context injection size, retrieval latency, cache hits/misses, read modes/full-document reads, budget overflows, omitted content, and repeated/recovery reads. Events are bounded and never store response/source contents, credentials, or secret values. Persistence is buffered and batched (flushed by event threshold, elapsed time, or `flushMetrics`), uses atomic `.docgraph` writes, and failures are ignored so metrics never break core tools.
 
 ## Security and filesystem safety
 

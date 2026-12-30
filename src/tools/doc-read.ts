@@ -69,16 +69,24 @@ export function registerDocgraphRead(pi: ExtensionAPI): void {
         const message = err instanceof Error ? err.message : "Document read failed";
         return fallback(`Read failed: ${message}`, "read_failed", isInitialized(ctx.cwd));
       }
-      recordMetricSafe(ctx.cwd, {
-        kind: "tool",
-        tool: READ_TOOL.name,
-        action: mode,
-        key: `${result.path}#${mode}`,
-        responseText: result.text,
-        latencyMs: Date.now() - started,
-        budget: p.budget,
-        cacheHit: true,
-      });
+      recordMetricSafe(
+        ctx.cwd,
+        {
+          kind: "tool",
+          tool: READ_TOOL.name,
+          action: mode,
+          key: `${result.path}#${mode}`,
+          responseText: result.text,
+          latencyMs: Date.now() - started,
+          budget: result.requestedBudget,
+          budgetMode: result.budgetMode,
+          overBudget: result.overBudget,
+          omitted: result.omitted,
+          omittedChars: result.omittedChars,
+          cacheHit: true,
+        },
+        { enabled: config.metrics.enabled },
+      );
       return {
         content: [{ type: "text", text: result.text }],
         details: {
