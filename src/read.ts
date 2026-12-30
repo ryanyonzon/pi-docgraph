@@ -1,5 +1,5 @@
 import { loadConfig, resolveBudget, resolveBudgetMode } from "./config.js";
-import { analyzeDocument, loadManifest } from "./documents.js";
+import { analyzeDocument, loadManifestDetailed } from "./documents.js";
 import { buildIndex, readIndex } from "./indexer.js";
 import { extractSectionBlocks, findSection } from "./markdown.js";
 import { isSecretPath, resolveRepoPath, safeReadFileBounded } from "./security.js";
@@ -201,8 +201,21 @@ export function readDocument(root: string, opts: ReadOptions): ReadResult {
   }
   const raw = read.content;
 
+  const manifestLoad = loadManifestDetailed(root);
+  if (manifestLoad.failure && manifestLoad.failure !== "missing") {
+    const text = `Docgraph manifest is ${manifestLoad.failure}; run docgraph_sync or docgraph_init to rebuild it.`;
+    return finish({
+      path,
+      mode,
+      text,
+      state: null,
+      contentPreserved: true,
+      recoverable: false,
+      error: "manifest_unavailable",
+    });
+  }
   const index = loadOrBuildIndex(root);
-  const manifest = loadManifest(root);
+  const manifest = manifestLoad.manifest;
   const record: DocumentRecord | null = analyzeDocument(
     root,
     path,

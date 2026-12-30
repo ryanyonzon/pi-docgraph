@@ -2,7 +2,6 @@ import { INDEX_PATH, MANIFEST_PATH } from "./config.js";
 import {
   buildManifest,
   createDocumentAnalysisStats,
-  loadManifest,
   loadManifestDetailed,
   recordReview,
   writeManifest,
@@ -156,11 +155,15 @@ export function syncService(root: string, opts: SyncOptions = {}): WorkspaceSnap
 }
 
 export function indexService(root: string, opts: { force?: boolean } = {}): WorkspaceSnapshot {
-  const hasManifest = loadManifest(root) !== null;
+  const manifestLoad = loadManifestDetailed(root);
+  const hasUsableManifest = manifestLoad.manifest !== null;
+  const manifestPresent = manifestLoad.failure !== "missing";
   return refreshWorkspace(root, {
     write: true,
     force: opts.force,
-    createManifest: hasManifest,
+    // Repair corrupt/oversized/incompatible manifests; only avoid creating a
+    // manifest from scratch when none existed and index-only behavior applies.
+    createManifest: hasUsableManifest || manifestPresent,
   });
 }
 

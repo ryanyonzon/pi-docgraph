@@ -55,15 +55,12 @@ import type {
   SearchIndexingStats,
   SymbolInfo,
 } from "./types.js";
-import { INDEX_VERSION } from "./types.js";
+import { INDEX_VERSION, METADATA_CACHE_VERSION } from "./types.js";
 import { sameFileMetadata, sha256 } from "./utils.js";
 
 export { sha256 };
 export { isSearchablePath, isTestPath } from "./file-policy.js";
 export { writeSearchIndex, readSearchIndex } from "./search-index.js";
-
-/** Bump when cached package/workspace/config parsing behavior changes. */
-const METADATA_CACHE_VERSION = 1;
 
 const NON_LANGUAGE_NAMES = new Set(["JSON", "YAML", "TOML", "Unknown"]);
 
@@ -724,15 +721,8 @@ export function buildIndexWithSearch(
       oldSame.analyzerVersion === analyzerVersion &&
       !changedByGit
     ) {
-      files[relPath] = {
-        ...oldSame,
-        path: relPath,
-        test: isTestPath(relPath),
-        gitDirty,
-        ...metadata,
-      };
-      stats.reusedFiles++;
-      stats.metadataCacheHits++;
+      let searchRepair: { content: string; hash: string } | null = null;
+      let canReuseCachedFile = true;
       // Search index may be stale/missing while the structural cache is valid.
       if (searchable && !searchResolved) {
         if (scannedFile.size > maxAnalysisBytes) {
@@ -740,32 +730,47 @@ export function buildIndexWithSearch(
         } else {
           const read = safeReadFileBounded(root, relPath, maxAnalysisBytes, observer);
           searchSourceReads++;
-          if (!read.ok) {
-            if (read.reason === "too-large") {
-              searchAccumulator.skipFile(relPath, "size", searchMetaFor(relPath, scannedFile));
-            } else {
-              diagnostics.push({
-                kind: "unreadable-file",
-                path: relPath,
-                code: read.reason,
-                message: `Cannot read searchable file ${relPath} (${read.reason}).`,
-              });
-              searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
-            }
-          } else if (read.content.includes("\0")) {
-            searchAccumulator.skipFile(relPath, "binary", scannedFile);
+          if (!read.ok || read.content.includes("\0")) {
+            // The file changed or disappeared after the scan; fall through to
+            // full verification so diagnostics and structural/search entries
+            // are rebuilt from one consistent content snapshot.
+            canReuseCachedFile = false;
           } else {
-            processSearchContent(
-              relPath,
-              read.content,
-              sha256(read.content),
-              scannedFile,
-              gitDirty,
-            );
+            const readHash = sha256(read.content);
+            if (
+              !sameFileMetadata(read.metadata, scannedFile) ||
+              read.bytes !== scannedFile.size ||
+              readHash !== oldSame.hash
+            ) {
+              canReuseCachedFile = false;
+            } else {
+              searchRepair = { content: read.content, hash: readHash };
+            }
           }
         }
       }
-      continue;
+
+      if (canReuseCachedFile) {
+        files[relPath] = {
+          ...oldSame,
+          path: relPath,
+          test: isTestPath(relPath),
+          gitDirty,
+          ...metadata,
+        };
+        stats.reusedFiles++;
+        stats.metadataCacheHits++;
+        if (searchRepair) {
+          processSearchContent(
+            relPath,
+            searchRepair.content,
+            searchRepair.hash,
+            scannedFile,
+            gitDirty,
+          );
+        }
+        continue;
+      }
     }
     stats.metadataCacheMisses++;
 

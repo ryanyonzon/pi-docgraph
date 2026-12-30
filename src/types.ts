@@ -3,6 +3,7 @@
 export const SCHEMA_VERSION = 2;
 export const INDEX_VERSION = 5;
 export const MANIFEST_VERSION = 2;
+export const METADATA_CACHE_VERSION = 1;
 export const CONFIG_VERSION = 1;
 export const METRICS_VERSION = 1;
 

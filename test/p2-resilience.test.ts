@@ -17,7 +17,7 @@ import { acquireRepoLock, withRepoLock } from "../src/lock.ts";
 import { MAX_METADATA_BYTES } from "../src/limits.ts";
 import { readDocument } from "../src/read.ts";
 import { clearSearchIndexReadCache } from "../src/search-index.ts";
-import { reviewService, statusService, syncService } from "../src/sync.ts";
+import { indexService, reviewService, statusService, syncService } from "../src/sync.ts";
 import { formatStatusReport } from "../src/health.ts";
 import { sha256 } from "../src/utils.ts";
 import {
@@ -122,7 +122,7 @@ test("source files grown after scan stream fingerprints instead of unbounded rea
       return (originalOpenSync as (...a: unknown[]) => number)(path, ...args);
     }) as typeof fs.openSync;
     syncBuiltinESMExports();
-    let built;
+    let built: ReturnType<typeof buildIndexWithSearch> | undefined;
     try {
       built = buildIndexWithSearch(cwd, { write: false });
     } finally {
@@ -404,6 +404,172 @@ test("unreadable directories and documents are reported and preserve tracked rec
     } catch {
       /* ignore */
     }
+    cleanupTemp(cwd);
+  }
+});
+
+test("malformed nested metadata caches are rejected as invalid schema and repaired", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "nested-cache-fixture" }),
+      "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
+      ".gitignore": "ignored/\n",
+      "src/a.ts": "export const a = 1;\n",
+    });
+    initService(cwd);
+    const indexPath = join(cwd, ".docgraph", "index.json");
+    const valid = JSON.parse(readFileSync(indexPath, "utf-8"));
+    const mutations: Array<[string, (data: any) => void]> = [
+      ["config metadata", (d) => { d.metadataCache.configFile.metadata = null; }],
+      ["config payload", (d) => { d.metadataCache.configFile.config = null; }],
+      ["ignore metadata", (d) => { d.metadataCache.ignoreFile.metadata = null; }],
+      ["ignore list metadata", (d) => { d.metadataCache.ignoreFiles[0].metadata = null; }],
+      ["workspace metadata", (d) => { d.metadataCache.workspaceConfig.metadata = null; }],
+      ["package metadata", (d) => { d.metadataCache.packages["package.json"].metadata = { dependencies: "not-an-object" }; }],
+      ["stats payload", (d) => { d.stats.search.totalFiles = -1; }],
+    ];
+    for (const [label, mutate] of mutations) {
+      const broken = structuredClone(valid);
+      mutate(broken);
+      writeFileSync(indexPath, JSON.stringify(broken));
+      assert.equal(readIndexDetailed(cwd).failure, "invalid-schema", label);
+      const repaired = syncService(cwd);
+      assert.ok(readIndex(cwd), `${label} should be repaired`);
+      assert.ok(
+        repaired.report.diagnostics.some(
+          (d) => d.kind === "index-invalid-schema" && d.path === ".docgraph/index.json",
+        ),
+        label,
+      );
+    }
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("indexService repairs corrupt persisted manifests with recovery diagnostics", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    const manifestPath = join(cwd, ".docgraph", "manifest.json");
+    writeFileSync(manifestPath, "{bad json");
+    const snapshot = indexService(cwd);
+    assert.ok(loadManifest(cwd));
+    assert.ok(snapshot.manifest.documents["docs/OVERVIEW.md"]);
+    assert.ok(
+      snapshot.report.diagnostics.some(
+        (d) => d.kind === "manifest-corrupt-json" && d.path === ".docgraph/manifest.json",
+      ),
+    );
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("docgraph_read reports corrupted manifests instead of silently dropping state", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    writeFileSync(join(cwd, ".docgraph", "manifest.json"), "{bad json");
+    const result = readDocument(cwd, { path: "docs/OVERVIEW.md", mode: "summary" });
+    assert.equal(result.state, null);
+    assert.equal(result.error, "manifest_unavailable");
+    assert.match(result.text, /manifest is corrupt-json/i);
+    assert.match(result.text, /docgraph_sync/);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("metadata-cache-hit search repair falls back to verification on post-scan file change", () => {
+  const cwd = makeTempRepo();
+  const originalOpenSync = fs.openSync;
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "cache-search-race-fixture" }),
+      "src/a.ts": "export const a = 1;\n",
+    });
+    initService(cwd);
+    fs.unlinkSync(join(cwd, ".docgraph", "search-index.json"));
+    const target = join(cwd, "src", "a.ts");
+    const changed = "export const a = 2;\nexport const b = 3;\n";
+    let replaced = false;
+    fs.openSync = ((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+      if (!replaced && String(path) === target) {
+        replaced = true;
+        writeFileSync(target, changed);
+      }
+      return (originalOpenSync as (...a: unknown[]) => number)(path, ...args);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    let built: ReturnType<typeof buildIndexWithSearch> | undefined;
+    try {
+      built = buildIndexWithSearch(cwd, { write: false });
+    } finally {
+      fs.openSync = originalOpenSync;
+      syncBuiltinESMExports();
+    }
+    assert.equal(replaced, true);
+    assert.ok(built);
+    const expected = sha256(changed);
+    assert.equal(built.index.files["src/a.ts"]?.hash, expected);
+    assert.equal(built.searchIndex.files["src/a.ts"]?.hash, expected);
+  } finally {
+    fs.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    cleanupTemp(cwd);
+  }
+});
+
+test("stale-lock cleanup is serialized so a concurrent cleaner cannot remove a live lock", () => {
+  const cwd = makeTempRepo();
+  const originalUnlinkSync = fs.unlinkSync;
+  let releaseA: (() => void) | null = null;
+  let releaseB: (() => void) | null = null;
+  let concurrentError: unknown = null;
+  let injected = false;
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    const lockPath = join(cwd, ".docgraph", "write.lock");
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 2147483647, token: "stale", createdAt: new Date().toISOString() }),
+    );
+    fs.unlinkSync = ((path: Parameters<typeof fs.unlinkSync>[0]) => {
+      if (!injected && String(path) === lockPath) {
+        injected = true;
+        try {
+          releaseB = acquireRepoLock(cwd);
+        } catch (error) {
+          concurrentError = error;
+        }
+      }
+      return originalUnlinkSync(path);
+    }) as typeof fs.unlinkSync;
+    syncBuiltinESMExports();
+    try {
+      releaseA = acquireRepoLock(cwd);
+    } finally {
+      fs.unlinkSync = originalUnlinkSync;
+      syncBuiltinESMExports();
+    }
+    assert.equal(injected, true);
+    assert.equal(releaseB, null);
+    assert.ok(concurrentError instanceof Error);
+    assert.match((concurrentError as Error).message, /locked by another operation/i);
+    assert.ok(releaseA);
+    releaseA();
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(existsSync(join(cwd, ".docgraph", "write.lock.cleanup")), false);
+  } finally {
+    fs.unlinkSync = originalUnlinkSync;
+    syncBuiltinESMExports();
+    if (releaseB) (releaseB as () => void)();
+    if (releaseA) (releaseA as () => void)();
     cleanupTemp(cwd);
   }
 });

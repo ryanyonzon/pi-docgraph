@@ -6,7 +6,7 @@ import type {
   Manifest,
   ProjectIndex,
 } from "./types.js";
-import { INDEX_VERSION, MANIFEST_VERSION } from "./types.js";
+import { INDEX_VERSION, MANIFEST_VERSION, METADATA_CACHE_VERSION } from "./types.js";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -98,26 +98,258 @@ function isIndexedFile(key: string, value: unknown): boolean {
   return true;
 }
 
-function validateMetadataCache(value: unknown): boolean {
+function isPositiveFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isRepoRelativeKey(value: unknown): value is string {
+  if (!isString(value) || value.length === 0) return false;
+  if (value.includes("\\") || value.includes("\0") || value.startsWith("/")) return false;
+  return value.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return (
+    isPlainObject(value) &&
+    Object.values(value).every((item) => typeof item === "string")
+  );
+}
+
+function isValidPackageJsonMetadata(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
-  if (typeof value.version !== "number" || !Number.isFinite(value.version)) return false;
-  if (!isPlainObject(value.packages)) return false;
-  if (!isNullableObject(value.workspaceConfig)) return false;
-  if (!isNullableObject(value.ignoreFile)) return false;
-  if (value.ignoreFiles !== undefined) {
+  for (const key of ["name", "version", "description", "main", "module"] as const) {
+    if (value[key] !== undefined && !isString(value[key])) return false;
+  }
+  if (
+    value.bin !== undefined &&
+    !(isString(value.bin) || isStringRecord(value.bin))
+  ) {
+    return false;
+  }
+  for (const key of [
+    "scripts",
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+  ] as const) {
+    if (value[key] !== undefined && !isStringRecord(value[key])) return false;
+  }
+  if (value.workspaces !== undefined) {
+    if (Array.isArray(value.workspaces)) {
+      if (!isStringArray(value.workspaces)) return false;
+    } else if (isPlainObject(value.workspaces)) {
+      if (
+        value.workspaces.packages !== undefined &&
+        !isStringArray(value.workspaces.packages)
+      ) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  if (value.engines !== undefined) {
     if (
-      !Array.isArray(value.ignoreFiles) ||
-      !value.ignoreFiles.every((entry) => isPlainObject(entry))
+      !isPlainObject(value.engines) ||
+      (value.engines.node !== undefined && !isString(value.engines.node))
     ) {
       return false;
     }
   }
-  if (!isNullableObject(value.configFile)) return false;
   return true;
 }
 
-function isNullableObject(value: unknown): boolean {
-  return value === null || isPlainObject(value);
+function isValidCachedPackageMetadata(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (!isSha256(value.hash)) return false;
+  if (value.metadata !== null && !isValidPackageJsonMetadata(value.metadata)) return false;
+  return true;
+}
+
+function isValidCachedIgnoreFile(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    isRepoRelativeKey(value.path) &&
+    isSha256(value.hash) &&
+    isMetadataSnapshot(value.metadata) &&
+    isStringArray(value.lines)
+  );
+}
+
+function isValidCachedWorkspaceConfig(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    isRepoRelativeKey(value.path) &&
+    isSha256(value.hash) &&
+    isMetadataSnapshot(value.metadata) &&
+    isStringArray(value.globs) &&
+    (value.gitDirty === undefined || typeof value.gitDirty === "boolean")
+  );
+}
+
+/** Accept legacy cached configs missing newer optional fields; normalizeConfig fills defaults. */
+function isValidCachedConfig(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (value.context !== undefined) {
+    if (!isPlainObject(value.context)) return false;
+    for (const key of ["defaultBudget", "maximumBudget"] as const) {
+      if (
+        value.context[key] !== undefined &&
+        !isPositiveFiniteNumber(value.context[key])
+      ) {
+        return false;
+      }
+    }
+    if (
+      value.context.budgetMode !== undefined &&
+      value.context.budgetMode !== "soft" &&
+      value.context.budgetMode !== "hard"
+    ) {
+      return false;
+    }
+  }
+  if (value.exclude !== undefined && !isStringArray(value.exclude)) return false;
+  if (value.indexing !== undefined) {
+    if (!isPlainObject(value.indexing)) return false;
+    for (const key of ["maxAnalysisBytes", "maxDocumentBytes"] as const) {
+      if (
+        value.indexing[key] !== undefined &&
+        !isPositiveFiniteNumber(value.indexing[key])
+      ) {
+        return false;
+      }
+    }
+  }
+  if (value.metrics !== undefined) {
+    if (!isPlainObject(value.metrics)) return false;
+    if (value.metrics.enabled !== undefined && typeof value.metrics.enabled !== "boolean") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidCachedConfigFile(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    isRepoRelativeKey(value.path) &&
+    isSha256(value.hash) &&
+    isMetadataSnapshot(value.metadata) &&
+    isValidCachedConfig(value.config)
+  );
+}
+
+function validateMetadataCache(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (value.version !== METADATA_CACHE_VERSION) return false;
+  if (!isPlainObject(value.packages)) return false;
+  for (const [path, entry] of Object.entries(value.packages)) {
+    if (!isRepoRelativeKey(path) || !isValidCachedPackageMetadata(entry)) return false;
+  }
+  if (
+    value.workspaceConfig !== null &&
+    !isValidCachedWorkspaceConfig(value.workspaceConfig)
+  ) {
+    return false;
+  }
+  if (value.ignoreFile !== null && !isValidCachedIgnoreFile(value.ignoreFile)) {
+    return false;
+  }
+  if (value.ignoreFiles !== undefined) {
+    if (
+      !Array.isArray(value.ignoreFiles) ||
+      !value.ignoreFiles.every(isValidCachedIgnoreFile)
+    ) {
+      return false;
+    }
+  }
+  if (value.configFile !== null && !isValidCachedConfigFile(value.configFile)) {
+    return false;
+  }
+  return true;
+}
+
+function isSearchIndexingStats(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const fields = [
+    "searchableFiles",
+    "filesIndexed",
+    "filesReused",
+    "filesRemoved",
+    "filesSkipped",
+    "bytesProcessed",
+    "sourceReads",
+    "cacheHits",
+    "cacheMisses",
+    "indexReads",
+    "indexBytesRead",
+    "totalFiles",
+    "totalTerms",
+    "durationMs",
+  ] as const;
+  return fields.every((field) => isNonNegativeInteger(value[field]));
+}
+
+function isDocumentAnalysisStats(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const fields = [
+    "documents",
+    "documentReads",
+    "documentBytesRead",
+    "sourceFingerprints",
+    "sourceFingerprintCacheHits",
+    "directoryScans",
+    "unreadableDocuments",
+    "oversizedDocuments",
+  ] as const;
+  return fields.every((field) => isNonNegativeInteger(value[field]));
+}
+
+function isIndexingStats(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const fields = [
+    "discoveredFiles",
+    "files",
+    "sourceFiles",
+    "testFiles",
+    "symbols",
+    "parsedFiles",
+    "astParses",
+    "reusedFiles",
+    "filesRead",
+    "bytesRead",
+    "fingerprintReads",
+    "filesHashed",
+    "metadataCacheHits",
+    "metadataCacheMisses",
+    "packageMetadataReads",
+    "packageMetadataCacheHits",
+    "packageMetadataCacheMisses",
+    "workspaceConfigReads",
+    "workspaceConfigCacheHits",
+    "workspaceConfigCacheMisses",
+    "configReads",
+    "configCacheHits",
+    "configCacheMisses",
+    "indexCacheReads",
+    "indexCacheBytesRead",
+    "ancillaryContentReads",
+    "ancillaryBytesRead",
+    "filesystemStatOperations",
+    "directoryEntriesRead",
+    "skippedAnalysisFiles",
+    "durationMs",
+  ] as const;
+  if (!fields.every((field) => isNonNegativeInteger(value[field]))) return false;
+  if (!isSearchIndexingStats(value.search)) return false;
+  if (
+    value.documentAnalysis !== undefined &&
+    !isDocumentAnalysisStats(value.documentAnalysis)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function validateStack(value: unknown): boolean {
@@ -237,13 +469,7 @@ export function validateProjectIndex(
   ) {
     return { ok: false, reason: "invalid-schema" };
   }
-  if (!isPlainObject(value.stats)) return { ok: false, reason: "invalid-schema" };
-  if (
-    value.stats.documentAnalysis !== undefined &&
-    !isPlainObject(value.stats.documentAnalysis)
-  ) {
-    return { ok: false, reason: "invalid-schema" };
-  }
+  if (!isIndexingStats(value.stats)) return { ok: false, reason: "invalid-schema" };
   if (value.diagnostics !== undefined && !isDiagnostics(value.diagnostics)) {
     return { ok: false, reason: "invalid-schema" };
   }
