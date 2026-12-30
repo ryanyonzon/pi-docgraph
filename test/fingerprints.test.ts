@@ -4,7 +4,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { initService } from "../src/init.ts";
-import { loadManifest } from "../src/documents.ts";
+import { computeVerificationState, loadManifest } from "../src/documents.ts";
 import { readIndex } from "../src/indexer.ts";
 import { reviewService, syncService } from "../src/sync.ts";
 import { makeTempRepo, cleanupTemp, writeFiles, readRepoFile } from "./helpers.ts";
@@ -238,6 +238,34 @@ ${metadataSources("assets/logo.png, .env, missing/file.sql")}
     assert.equal(reviewed.reviewed[0]!.state, "invalid");
     doc = loadManifest(cwd)!.documents["docs/BAD.md"]!;
     assert.equal(doc.verification.state, "invalid");
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("verification stays invalid for unresolved refs even with a stale validity flag", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "src/index.ts": "export const app = 1;\n",
+      "docs/NONE.md": `# None\n\n${metadataSources("None")}\n`,
+      "docs/MISSING.md": `# Missing\n\n${metadataSources("missing/file.sql")}\n`,
+    });
+    initService(cwd);
+    const index = readIndex(cwd)!;
+    const manifest = loadManifest(cwd)!;
+
+    const none = manifest.documents["docs/NONE.md"]!;
+    assert.equal(none.verification.state, "unverified");
+    assert.equal(reviewService(cwd, ["docs/NONE.md"]).reviewed[0]!.state, "verified");
+
+    const missing = manifest.documents["docs/MISSING.md"]!;
+    assert.equal(missing.verification.state, "invalid");
+    const staleValidity = {
+      ...missing,
+      structural: { ...missing.structural, valid: true },
+    };
+    assert.equal(computeVerificationState(staleValidity, index), "invalid");
   } finally {
     cleanupTemp(cwd);
   }

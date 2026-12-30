@@ -335,14 +335,9 @@ export function computeVerificationState(
   },
   index: ProjectIndex,
 ): VerificationState {
+  // Any structural issue, including unresolved source references, makes the
+  // document invalid regardless of its semantic review status.
   if (!doc.structural.valid || doc.structural.issues.length > 0) return "invalid";
-  const unresolvedRef = doc.structural.issues.some((issue) => {
-    if (issue.kind !== "missing-file" && issue.kind !== "unfingerprintable-source") {
-      return false;
-    }
-    return !doc.refs || doc.refs.some((ref) => ref.path === issue.target);
-  });
-  if (unresolvedRef) return "invalid";
   const v = doc.verification;
   if (!v.reviewedAt || !v.reviewedBy || !v.reviewedDocHash || !v.reviewedSources) {
     return "unverified";

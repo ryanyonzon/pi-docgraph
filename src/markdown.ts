@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { posix } from "node:path";
 
 import type { DocMetadata, Heading, StructuralIssue } from "./types.js";
@@ -315,12 +315,6 @@ export function validateLinks(
             });
           }
         }
-      }
-      // Directory/file existence handled above.
-      try {
-        if (!statSync(full)) continue;
-      } catch {
-        /* already checked */
       }
     } else {
       issues.push({
