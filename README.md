@@ -74,6 +74,8 @@ docgraph_sync({ dryRun: true })
 docgraph_sync({ action: "review", documents: ["docs/OVERVIEW.md"] })
 ```
 
+`dryRun` validates normal sync without writing metadata; it cannot be combined with `action: "review"` (or CLI `--review`), which is rejected without writing anything.
+
 `docgraph_sync` never clears a semantic review requirement automatically. Only an explicit `action: "review"` records that named documents were reviewed against the current source revision and fingerprints. That record is an agent attestation, not proof produced by a static scanner.
 
 ## Slash commands
@@ -240,7 +242,7 @@ Runtime metrics are opt-in (`metrics.enabled`, disabled by default). When disabl
 ## Security and filesystem safety
 
 - Repository-root containment checks reject absolute paths, `..` traversal, NUL bytes, and symlinks escaping the root.
-- Writes are restricted to `.docgraph/*` generated metadata and new approved docs (`README.md`, `AGENTS.md`, `docs/**/*.md`). Existing docs are never overwritten. Source files are never modified.
+- Writes are restricted to `.docgraph/*` generated metadata and new approved docs (`README.md`, `AGENTS.md`, `docs/**/*.md`). Existing docs are never overwritten. Source files are never modified. Approved documentation writes verify canonical containment and reject any symlinked directory ancestry so an internal symlink (for example `docs -> src`) cannot redirect writes outside the approved locations.
 - Secrets and credential files (`.env*` except examples, keys, certificates, credential files, `.aws`/`.ssh`) are excluded from discovery, structural indexing, and source-content search indexing.
 - Inline source content is sanitized in memory before search tokenization to remove recognized credential patterns and private-key blocks; this is deterministic pattern-based protection, not comprehensive secret scanning.
 - Only environment variable **names** are indexed, never values.

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -40,9 +40,15 @@ function isMainModule(): boolean {
   const arg = process.argv[1];
   if (!arg) return false;
   try {
-    return resolve(arg) === resolve(fileURLToPath(import.meta.url));
+    const invoked = realpathSync(resolve(arg));
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    return invoked === self;
   } catch {
-    return false;
+    try {
+      return resolve(arg) === resolve(fileURLToPath(import.meta.url));
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -142,6 +148,10 @@ export function runCli(argv: string[], io: CliIO = {}): number {
         return 0;
       }
       case "sync": {
+        if (reviews.length > 0 && dryRun) {
+          err("--review cannot be combined with --dry-run; no metadata was written.");
+          return 2;
+        }
         if (reviews.length > 0) {
           const result = reviewService(root, reviews);
           if (json) {

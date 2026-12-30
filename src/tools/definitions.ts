@@ -73,7 +73,9 @@ export const SYNC_TOOL = {
     documents: Type.Optional(
       Type.Array(Type.String(), { description: "Reviewed document paths (review action)" }),
     ),
-    dryRun: Type.Optional(Type.Boolean({ description: "Validate without writing metadata" })),
+    dryRun: Type.Optional(
+      Type.Boolean({ description: "Validate without writing metadata (not supported with review)" }),
+    ),
     json: Type.Optional(Type.Boolean({ description: "Return machine-readable JSON" })),
   }),
 };

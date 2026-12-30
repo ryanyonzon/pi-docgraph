@@ -329,6 +329,95 @@ export function resolveRepoPath(root: string, relPath: string, observer?: FsObse
 }
 
 /**
+ * Resolve an approved documentation write destination and guarantee the actual
+ * canonical location stays inside the approved location (`README.md`,
+ * `AGENTS.md`, or Markdown files under `docs/`). Symlinked ancestry is rejected
+ * so writes cannot be redirected into source or secret directories.
+ */
+function resolveDocWritePath(root: string, relPath: string): string {
+  const normalized = canonicalWritePath(relPath);
+  if (!isDocPath(normalized)) {
+    throw new PathSecurityError("Write destination is not an approved documentation path");
+  }
+  if (isSecretPath(normalized)) {
+    throw new PathSecurityError("Write destination is a secret path");
+  }
+
+  const realR = realRoot(root);
+  const full = resolve(realR, normalized);
+  if (!isInside(realR, full)) {
+    throw new PathSecurityError("Documentation path escapes repository root");
+  }
+
+  const components = normalized.split("/");
+  if (components.length === 1) {
+    if (normalized !== "README.md" && normalized !== "AGENTS.md") {
+      throw new PathSecurityError("Write destination is not an approved documentation path");
+    }
+  } else {
+    const docsDir = resolve(realR, "docs");
+    if (components[0] !== "docs" || !isInside(docsDir, full) || full === docsDir) {
+      throw new PathSecurityError("Write destination is not an approved documentation path");
+    }
+  }
+
+  // Walk every existing lexical component under the real root and reject
+  // any symlink (including dangling symlinks) in the ancestry or final path.
+  let cursor = realR;
+  for (let i = 0; i < components.length; i++) {
+    cursor = resolve(cursor, components[i]!);
+    let stat;
+    try {
+      stat = lstatSync(cursor);
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? String((error as { code?: unknown }).code)
+          : "";
+      if (code === "ENOENT") break;
+      throw new PathSecurityError("Documentation path cannot be inspected");
+    }
+    if (stat.isSymbolicLink()) {
+      throw new PathSecurityError("Documentation path ancestry must not contain symlinks");
+    }
+    if (i < components.length - 1 && !stat.isDirectory()) {
+      throw new PathSecurityError("Documentation path parent is not a directory");
+    }
+  }
+
+  // Verify the nearest existing canonical target remains inside the approved
+  // root (or the `docs` directory for docs paths).
+  let probe = full;
+  while (probe !== realR) {
+    try {
+      lstatSync(probe);
+      break;
+    } catch {
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  let realProbe: string;
+  try {
+    realProbe = realpathSync(probe);
+  } catch {
+    throw new PathSecurityError("Documentation path cannot be resolved");
+  }
+  if (!isInside(realR, realProbe)) {
+    throw new PathSecurityError("Documentation path escapes repository root");
+  }
+  if (components.length > 1) {
+    const docsDir = resolve(realR, "docs");
+    if (probe !== realR && !isInside(docsDir, realProbe)) {
+      throw new PathSecurityError("Documentation path escapes docs directory");
+    }
+  }
+
+  return full;
+}
+
+/**
  * Resolve a generated-file destination and guarantee it stays inside the real
  * `.docgraph` directory. This validates the lexical path, canonical root,
  * actual `.docgraph` directory, and existing symlink ancestry.
@@ -901,7 +990,7 @@ export function safeWriteFile(
     if (!allowed) return false;
 
     const resolveDestination = () =>
-      generated ? resolveGeneratedPath(root, normalized) : resolveRepoPath(root, normalized);
+      generated ? resolveGeneratedPath(root, normalized) : resolveDocWritePath(root, normalized);
 
     let full = resolveDestination();
     if (opts.noOverwrite && lexists(full)) return false;
@@ -918,7 +1007,9 @@ export function safeWriteFile(
     const dirRel = posix.dirname(normalized);
     const tmpName = `.${basename(full)}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1_000_000_000)}.tmp`;
     const tmpRel = dirRel === "." ? tmpName : `${dirRel}/${tmpName}`;
-    tmpFull = generated ? resolveGeneratedPath(root, tmpRel) : resolveRepoPath(root, tmpRel);
+    tmpFull = generated
+      ? resolveGeneratedPath(root, tmpRel)
+      : resolve(dirname(full), tmpName);
     if (dirname(tmpFull) !== dirname(full)) return false;
 
     writeFileSync(tmpFull, content, { encoding: "utf-8", flag: "wx" });

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import defaultExport from "../src/index.ts";
 import { registerEvents } from "../src/events/index.ts";
@@ -102,6 +103,43 @@ test("tools execute through init/context/read/sync and handle uninitialized erro
 
     const dry = await runTool(tool("docgraph_sync"), { dryRun: true }, ctx);
     assert.match(toolText(dry), /dry run/);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("docgraph_sync rejects dryRun with review without writing metadata", async () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    const { pi, tools } = mockPi();
+    defaultExport(pi);
+    const tool = (name: string) => tools.find((t) => t.name === name)!;
+    const { ctx } = makeCtx({ cwd });
+    await runTool(tool("docgraph_init"), {}, ctx);
+    const manifestPath = `${cwd}/.docgraph/manifest.json`;
+    const before = readFileSync(manifestPath, "utf-8");
+
+    const dryReview = await runTool(
+      tool("docgraph_sync"),
+      { action: "review", documents: ["docs/OVERVIEW.md"], dryRun: true },
+      ctx,
+    );
+    assert.match(toolText(dryReview), /dryRun/i);
+    assert.match(toolText(dryReview), /no metadata was written/i);
+    assert.equal((dryReview.details as { error: string }).error, "dry_run_review_unsupported");
+    assert.equal(readFileSync(manifestPath, "utf-8"), before);
+    const manifest = JSON.parse(before) as {
+      documents: Record<string, { verification: { state: string } }>;
+    };
+    assert.equal(manifest.documents["docs/OVERVIEW.md"]!.verification.state, "unverified");
+
+    const review = await runTool(
+      tool("docgraph_sync"),
+      { action: "review", documents: ["docs/OVERVIEW.md"] },
+      ctx,
+    );
+    assert.match(toolText(review), /Reviewed docs\/OVERVIEW\.md \[verified\]/);
   } finally {
     cleanupTemp(cwd);
   }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { initService } from "../src/init.ts";
@@ -84,6 +84,21 @@ test("init is idempotent and returns empty created list on re-run", () => {
     assert.equal(second.created.length, 0);
     assert.equal(readRepoFile(cwd, "README.md")!.split("# Auth Fixture").length, 2);
     assert.equal(Object.keys(loadManifest(cwd)!.documents).length, first.docsCount);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("init refuses to write docs through a symlinked docs directory", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, { "src/a.ts": "export const a = 1;\n" });
+    symlinkSync("src", join(cwd, "docs"));
+    const result = initService(cwd);
+    assert.equal(result.created.includes("docs/OVERVIEW.md"), false);
+    assert.equal(existsSync(join(cwd, "src", "OVERVIEW.md")), false);
+    assert.equal(result.created.includes("README.md"), true);
+    assert.equal(result.created.includes("AGENTS.md"), true);
   } finally {
     cleanupTemp(cwd);
   }

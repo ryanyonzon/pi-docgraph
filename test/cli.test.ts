@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { runCli } from "../src/cli.ts";
 import { makeTempRepo, cleanupTemp, writeAuthFixture, writeFiles } from "./helpers.ts";
@@ -94,6 +96,60 @@ test("CLI dry-run sync does not write metadata; errors and help are safe", () =>
 
     const badOption = cli(["status", "--bogus"], cwd);
     assert.equal(badOption.code, 2);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("CLI main module runs when invoked through a symlinked bin path", () => {
+  const cwd = makeTempRepo();
+  try {
+    const cliSource = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+    const link = join(cwd, "pi-docgraph");
+    symlinkSync(cliSource, link);
+
+    const version = spawnSync(process.execPath, ["--import", "tsx", link, "--version"], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+    });
+    assert.equal(version.status, 0, version.stderr);
+    assert.match(version.stdout.trim(), /^\d+\.\d+\.\d+/);
+
+    const help = spawnSync(process.execPath, ["--import", "tsx", link, "--help"], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+    });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /pi-docgraph init/);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("CLI dry-run review is rejected without writing verification metadata", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    cli(["init", "--cwd", cwd], cwd);
+    const manifestPath = join(cwd, ".docgraph", "manifest.json");
+    const before = readFileSync(manifestPath, "utf-8");
+
+    const dryReview = cli(
+      ["sync", "--cwd", cwd, "--dry-run", "--review", "docs/OVERVIEW.md"],
+      cwd,
+    );
+    assert.equal(dryReview.code, 2);
+    assert.match(dryReview.err, /--review cannot be combined with --dry-run/i);
+    assert.equal(readFileSync(manifestPath, "utf-8"), before);
+    const manifest = JSON.parse(before) as {
+      documents: Record<string, { verification: { state: string } }>;
+    };
+    assert.equal(manifest.documents["docs/OVERVIEW.md"]!.verification.state, "unverified");
+
+    const review = cli(["sync", "--cwd", cwd, "--review", "docs/OVERVIEW.md"], cwd);
+    assert.equal(review.code, 0);
+    assert.match(review.out, /Reviewed docs\/OVERVIEW\.md \[verified\]/);
   } finally {
     cleanupTemp(cwd);
   }

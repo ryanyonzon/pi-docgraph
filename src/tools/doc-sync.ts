@@ -67,6 +67,18 @@ export function registerDocgraphSync(pi: ExtensionAPI): void {
         }
 
         if (action === "review") {
+          if (p.dryRun) {
+            const text =
+              "Review cannot be combined with dryRun; no metadata was written. Omit dryRun to record a review.";
+            return {
+              content: [{ type: "text", text }],
+              details: {
+                action: "review",
+                error: "dry_run_review_unsupported",
+                state: { initialized: isInitialized(ctx.cwd), schemaVersion: SCHEMA_VERSION },
+              },
+            };
+          }
           const docs = p.documents ?? (p.path && p.path !== "all" ? [p.path] : []);
           const result = reviewService(ctx.cwd, docs);
           const lines: string[] = [];

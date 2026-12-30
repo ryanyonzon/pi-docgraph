@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -195,6 +195,54 @@ test("writeGenerated rejects a .docgraph directory symlink escape", () => {
   } finally {
     cleanupTemp(cwd);
     cleanupTemp(outside);
+  }
+});
+
+test("documentation writes reject symlinked ancestry and stay inside approved docs", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "src/a.ts": "export const a = 1;\n",
+      "secrets/token.txt": "secret\n",
+      ".ssh/known": "x\n",
+    });
+
+    // docs -> src: must not create files inside src.
+    symlinkSync("src", join(cwd, "docs"));
+    assert.equal(writeNewDoc(cwd, "docs/OVERVIEW.md", "# Overview\n"), false);
+    assert.equal(safeWriteFile(cwd, "docs/OVERVIEW.md", "# Overview\n"), false);
+    assert.equal(existsSync(join(cwd, "src", "OVERVIEW.md")), false);
+    rmSync(join(cwd, "docs"));
+
+    // Nested directory symlink under docs -> src.
+    mkdirSync(join(cwd, "docs"), { recursive: true });
+    symlinkSync("../src", join(cwd, "docs", "sub"));
+    assert.equal(writeNewDoc(cwd, "docs/sub/NEW.md", "# New\n"), false);
+    assert.equal(existsSync(join(cwd, "src", "NEW.md")), false);
+    rmSync(join(cwd, "docs", "sub"));
+
+    // Symlink under docs -> secret directories.
+    symlinkSync("../secrets", join(cwd, "docs", "sec"));
+    assert.equal(writeNewDoc(cwd, "docs/sec/NEW.md", "# New\n"), false);
+    assert.equal(existsSync(join(cwd, "secrets", "NEW.md")), false);
+    rmSync(join(cwd, "docs", "sec"));
+
+    symlinkSync("../.ssh", join(cwd, "docs", "ssh"));
+    assert.equal(writeNewDoc(cwd, "docs/ssh/NEW.md", "# New\n"), false);
+    assert.equal(existsSync(join(cwd, ".ssh", "NEW.md")), false);
+    rmSync(join(cwd, "docs", "ssh"));
+
+    // Dangling symlink directory under docs.
+    symlinkSync("../missing-dir", join(cwd, "docs", "dangling"));
+    assert.equal(writeNewDoc(cwd, "docs/dangling/NEW.md", "# New\n"), false);
+    assert.equal(existsSync(join(cwd, "missing-dir", "NEW.md")), false);
+    rmSync(join(cwd, "docs", "dangling"));
+
+    // Legitimate nested docs still write.
+    assert.equal(writeNewDoc(cwd, "docs/nested/deep/NEW.md", "# New\n"), true);
+    assert.equal(readRepoFile(cwd, "docs/nested/deep/NEW.md"), "# New\n");
+  } finally {
+    cleanupTemp(cwd);
   }
 });
 
