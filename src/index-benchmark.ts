@@ -155,7 +155,15 @@ function initGit(cwd: string): void {
 }
 
 function resetToBaseline(cwd: string): void {
-  git(cwd, ["checkout", "--", "."]);
+  const root = execFileSync("git", ["rev-list", "--max-parents=0", "HEAD"], {
+    cwd,
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "ignore"],
+  })
+    .trim()
+    .split("\n")[0];
+  if (root) git(cwd, ["reset", "--hard", root]);
+  else git(cwd, ["checkout", "--", "."]);
   git(cwd, ["clean", "-fd"]);
 }
 
@@ -325,6 +333,21 @@ function buildScenarios(): ScenarioDefinition[] {
       },
     },
     {
+      name: "dirty-working-tree-first-index",
+      description: "First index after introducing an uncommitted modification.",
+      beforeIteration(root) {
+        resetToBaseline(root);
+        buildIndex(root, { write: true });
+      },
+      run(root) {
+        writeFileSync(
+          join(root, mod0),
+          "export function mod0() { return 9999; }\n",
+        );
+        return buildIndex(root, { write: true });
+      },
+    },
+    {
       name: "repeated-dirty-working-tree",
       description: "Unchanged uncommitted modifications in a Git working tree.",
       setup(root) {
@@ -334,6 +357,43 @@ function buildScenarios(): ScenarioDefinition[] {
           join(root, mod0),
           "export function mod0() { return 9999; }\n",
         );
+        buildIndex(root, { write: true });
+      },
+      run(root) {
+        return buildIndex(root, { write: true });
+      },
+    },
+    {
+      name: "commit-transition",
+      description: "Indexing after committing previously indexed dirty content.",
+      beforeIteration(root) {
+        resetToBaseline(root);
+        buildIndex(root, { write: true });
+        writeFileSync(
+          join(root, mod0),
+          "export function mod0() { return 9999; }\n",
+        );
+        buildIndex(root, { write: true });
+        git(root, ["add", mod0]);
+        git(root, ["commit", "-m", "commit indexed dirty content"]);
+      },
+      run(root) {
+        return buildIndex(root, { write: true });
+      },
+    },
+    {
+      name: "post-commit-unchanged",
+      description: "Unchanged working tree after committing indexed dirty content.",
+      setup(root) {
+        resetToBaseline(root);
+        buildIndex(root, { write: true });
+        writeFileSync(
+          join(root, mod0),
+          "export function mod0() { return 9999; }\n",
+        );
+        buildIndex(root, { write: true });
+        git(root, ["add", mod0]);
+        git(root, ["commit", "-m", "commit indexed dirty content"]);
         buildIndex(root, { write: true });
       },
       run(root) {

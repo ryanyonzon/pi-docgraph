@@ -12,6 +12,8 @@ export interface ChangedFile {
   untracked?: boolean;
 }
 
+const REVISION_RE = /^[0-9a-f]{7,40}$/i;
+
 function git(root: string, args: string[]): string | null {
   try {
     return execFileSync("git", args, {
@@ -28,7 +30,7 @@ function git(root: string, args: string[]): string | null {
 export function getGitRevision(root: string): string | null {
   const out = git(root, ["rev-parse", "HEAD"]);
   const rev = out?.trim();
-  return rev && /^[0-9a-f]{7,40}$/i.test(rev) ? rev : null;
+  return rev && REVISION_RE.test(rev) ? rev : null;
 }
 
 function statusKind(x: string, y: string): ChangeStatus | null {
@@ -38,47 +40,69 @@ function statusKind(x: string, y: string): ChangeStatus | null {
   if (x === "D" || y === "D") return "deleted";
   if (x === "A" || y === "A") return "added";
   if (x === "M" || y === "M" || x === "T" || y === "T") return "modified";
+  if (x === "U" || y === "U") return "modified";
   return null;
 }
 
-/** Parse `git status --porcelain=v1 -z` output into changed files. */
-export function parsePorcelainStatus(raw: string): ChangedFile[] {
+function parsePorcelainStatusChecked(raw: string): ChangedFile[] | null {
   const tokens = raw.split("\0");
+  if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
   const out: ChangedFile[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
-    if (token.length < 4) continue;
+    // Porcelain v1 -z records are `XY PATH`, followed by the original path
+    // for rename/copy records.
+    if (token.length < 4 || token[2] !== " ") return null;
     const x = token[0]!;
     const y = token[1]!;
     const path = token.slice(3);
+    if (!path) return null;
+    if (x === "!" && y === "!") continue;
     const kind = statusKind(x, y);
-    if (!kind) continue;
+    if (!kind) return null;
     if (kind === "renamed") {
-      const oldPath = tokens[++i] ?? "";
+      const oldPath = tokens[++i];
+      if (!oldPath) return null;
       out.push({ path, status: kind, oldPath });
     } else {
-      out.push({ path, status: kind, ...(x === "?" && y === "?" ? { untracked: true } : {}) });
+      out.push({
+        path,
+        status: kind,
+        ...(x === "?" && y === "?" ? { untracked: true } : {}),
+      });
     }
   }
   return out;
 }
 
-function parseNameStatus(raw: string): ChangedFile[] {
+/** Parse `git status --porcelain=v1 -z` output into changed files. */
+export function parsePorcelainStatus(raw: string): ChangedFile[] {
+  return parsePorcelainStatusChecked(raw) ?? [];
+}
+
+/**
+ * Parse `git diff --name-status -M -z` output. Rename/copy records contain
+ * both the original and destination paths, each NUL-delimited.
+ */
+export function parseNameStatusZ(raw: string): ChangedFile[] | null {
+  const tokens = raw.split("\0");
+  if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
   const changes: ChangedFile[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    const parts = line.split("\t");
-    const code = parts[0] ?? "";
-    if (code.startsWith("R") || code.startsWith("C")) {
-      const oldPath = parts[1] ?? "";
-      const newPath = parts[2] ?? "";
-      if (newPath) changes.push({ path: newPath, status: "renamed", oldPath });
-    } else if (code.startsWith("D")) {
-      if (parts[1]) changes.push({ path: parts[1], status: "deleted" });
-    } else if (code.startsWith("A")) {
-      if (parts[1]) changes.push({ path: parts[1], status: "added" });
-    } else if (parts[1]) {
-      changes.push({ path: parts[1], status: "modified" });
+  for (let i = 0; i < tokens.length; ) {
+    const code = tokens[i++]!;
+    if (!/^[ACDMRTUXB][0-9]*$/.test(code)) return null;
+    const status = code[0]!;
+    if (status === "R" || status === "C") {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (!oldPath || !newPath) return null;
+      changes.push({ path: newPath, status: "renamed", oldPath });
+    } else {
+      const path = tokens[i++];
+      if (!path) return null;
+      if (status === "D") changes.push({ path, status: "deleted" });
+      else if (status === "A") changes.push({ path, status: "added" });
+      else changes.push({ path, status: "modified" });
     }
   }
   return changes;
@@ -90,11 +114,12 @@ export function getGitChangedFiles(root: string): ChangedFile[] {
   return parsePorcelainStatus(out);
 }
 
-/** Tracked changes between `rev` and the current working tree. */
+/** Committed tracked changes between `rev` and HEAD (excludes working tree). */
 export function getGitDiffSince(root: string, rev: string): ChangedFile[] {
-  const out = git(root, ["diff", "--name-status", "-M", rev]);
+  if (!REVISION_RE.test(rev)) return [];
+  const out = git(root, ["diff", "--name-status", "-M", "-z", rev, "HEAD"]);
   if (out === null) return [];
-  return parseNameStatus(out);
+  return parseNameStatusZ(out) ?? [];
 }
 
 function gitRootMatches(root: string, topLevel: string): boolean {
@@ -111,7 +136,7 @@ export interface GitChangeSet {
   revision: string | null;
   /** Tracked paths currently staged/unstaged/deleted/renamed relative to HEAD. */
   workingTreePaths: string[];
-  /** Tracked paths changed between the previous index revision and the working tree. */
+  /** Committed paths changed between the previous index revision and HEAD. */
   revisionPaths: string[];
   /** Whether change sets fully describe tracked changes since the previous index. */
   reliable: boolean;
@@ -120,6 +145,11 @@ export interface GitChangeSet {
 /**
  * Compute Git change information for incremental indexing. `previousRevision`
  * is `undefined` when there is no previous index to compare against.
+ *
+ * Committed changes (`revisionPaths`) are computed only between the previously
+ * indexed revision and HEAD. Working-tree changes (`workingTreePaths`) are
+ * computed independently from Git status relative to HEAD, so uncommitted
+ * modifications never leak into the committed change set.
  */
 export function getGitChangeSet(
   root: string,
@@ -135,34 +165,60 @@ export function getGitChangeSet(
       reliable: false,
     };
   }
+
+  const revision = getGitRevision(root);
   const statusRaw = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   if (statusRaw === null) {
     return {
-      available: false,
-      revision: null,
+      available: true,
+      revision,
       workingTreePaths: [],
       revisionPaths: [],
       reliable: false,
     };
   }
 
-  const revision = getGitRevision(root);
+  let reliable = true;
+  const statusChanges = parsePorcelainStatusChecked(statusRaw);
+  if (statusChanges === null) reliable = false;
   const workingTree = new Set<string>();
-  for (const change of parsePorcelainStatus(statusRaw)) {
-    if (!change.untracked) workingTree.add(change.path);
+  for (const change of statusChanges ?? []) {
+    if (change.untracked) continue;
+    workingTree.add(change.path);
+    if (change.oldPath) workingTree.add(change.oldPath);
   }
 
   const revisionChanged = new Set<string>();
-  let reliable = true;
-  if (previousRevision === null) {
+  if (previousRevision === undefined) {
+    // No previous index exists yet; there is no committed baseline to compare.
+  } else if (previousRevision === null) {
     // A previous index without a HEAD revision cannot be compared against new commits.
     if (revision !== null) reliable = false;
-  } else if (typeof previousRevision === "string" && revision !== previousRevision) {
-    const diffRaw = git(root, ["diff", "--name-status", "-M", previousRevision]);
+  } else if (!REVISION_RE.test(previousRevision)) {
+    reliable = false;
+  } else if (revision === null) {
+    reliable = false;
+  } else if (revision !== previousRevision) {
+    const diffRaw = git(root, [
+      "diff",
+      "--name-status",
+      "-M",
+      "-z",
+      previousRevision,
+      "HEAD",
+    ]);
     if (diffRaw === null) {
       reliable = false;
     } else {
-      for (const change of parseNameStatus(diffRaw)) revisionChanged.add(change.path);
+      const changes = parseNameStatusZ(diffRaw);
+      if (changes === null) {
+        reliable = false;
+      } else {
+        for (const change of changes) {
+          revisionChanged.add(change.path);
+          if (change.oldPath) revisionChanged.add(change.oldPath);
+        }
+      }
     }
   }
 

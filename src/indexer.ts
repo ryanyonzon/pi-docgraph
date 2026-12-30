@@ -526,14 +526,19 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     const analyzerVersion = analyzerVersionForPath(relPath);
     const metadata = metadataFromScan(scannedFile);
     const gitDirty = gitState.available ? gitWorkingTreePaths.has(relPath) : undefined;
-    const changedByGit =
-      gitTrusted &&
-      (gitRevisionPaths.has(relPath) ||
-        (oldSame !== undefined && oldSame.gitDirty !== gitDirty));
+    // Committed changes (previous revision -> HEAD) and working-tree state
+    // transitions are evaluated independently. A file that was already indexed
+    // while dirty remains eligible for the metadata-cache fast path if it is
+    // still dirty and unchanged on disk.
+    const changedByCommittedGit = gitTrusted && gitRevisionPaths.has(relPath);
+    const dirtyStateChanged =
+      gitTrusted && oldSame !== undefined && oldSame.gitDirty !== gitDirty;
+    const changedByGit = changedByCommittedGit || dirtyStateChanged;
 
-    // Trusted Git change detection skips unchanged tracked files; otherwise a
-    // validated filesystem metadata cache is the fast path. Changed or
-    // uncertain files always verify their content hash below.
+    // Trusted Git change detection forces verification for committed changes
+    // and dirty-state transitions; otherwise a validated filesystem metadata
+    // cache is the fast path. Changed or uncertain files always verify their
+    // content hash below.
     if (
       metadataCacheTrusted &&
       oldSame &&
@@ -696,10 +701,10 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
         if (stat.ok) wsMetadata = stat.metadata;
       }
       const wsGitDirty = gitState.available ? gitWorkingTreePaths.has(wsPath) : undefined;
-      const wsChangedByGit =
-        gitTrusted &&
-        (gitRevisionPaths.has(wsPath) ||
-          (cached !== null && cached.gitDirty !== wsGitDirty));
+      const wsChangedByCommittedGit = gitTrusted && gitRevisionPaths.has(wsPath);
+      const wsDirtyStateChanged =
+        gitTrusted && cached !== null && cached.gitDirty !== wsGitDirty;
+      const wsChangedByGit = wsChangedByCommittedGit || wsDirtyStateChanged;
       if (
         cached &&
         wsMetadata &&

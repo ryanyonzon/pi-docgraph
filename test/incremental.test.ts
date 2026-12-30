@@ -631,3 +631,362 @@ test("large files stream fingerprints, skip AST analysis, and invalidate on conf
     cleanupTemp(cwd);
   }
 });
+
+test("repeated unchanged dirty working tree reuses metadata cache without content operations", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "dirty-cache-fixture" }),
+      "src/app.ts": "export function app() { return 1; }\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+
+    const clean = buildIndex(cwd, { write: true });
+    const files = clean.stats.files;
+
+    writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 2; }\n");
+    const firstDirty = buildIndex(cwd, { write: true });
+    assert.equal(firstDirty.stats.filesRead, 1);
+    assert.equal(firstDirty.stats.filesHashed, 1);
+    assert.equal(firstDirty.stats.parsedFiles, 1);
+    assert.equal(firstDirty.stats.astParses, 1);
+    assert.equal(firstDirty.stats.metadataCacheHits, files - 1);
+    assert.equal(firstDirty.stats.metadataCacheMisses, 1);
+    assert.equal(firstDirty.files["src/app.ts"]!.gitDirty, true);
+
+    const repeatedDirty = buildIndex(cwd, { write: true });
+    assert.equal(repeatedDirty.stats.filesRead, 0);
+    assert.equal(repeatedDirty.stats.filesHashed, 0);
+    assert.equal(repeatedDirty.stats.parsedFiles, 0);
+    assert.equal(repeatedDirty.stats.astParses, 0);
+    assert.equal(repeatedDirty.stats.metadataCacheHits, files);
+    assert.equal(repeatedDirty.stats.metadataCacheMisses, 0);
+    assert.equal(repeatedDirty.files["src/app.ts"]!.gitDirty, true);
+    assert.equal(
+      repeatedDirty.files["src/app.ts"]!.hash,
+      firstDirty.files["src/app.ts"]!.hash,
+    );
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("uncommitted working-tree changes do not leak into committed revision diff", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "independent-git-state-fixture" }),
+      "src/app.ts": "export const app = 1;\n",
+      "src/other.ts": "export const other = 1;\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    buildIndex(cwd, { write: true });
+
+    // Index app while it is dirty, then commit an unrelated file. App stays
+    // dirty but must remain eligible for the metadata cache because no commit
+    // changed its path.
+    writeFileSync(join(cwd, "src/app.ts"), "export const app = 2;\n");
+    const dirty = buildIndex(cwd, { write: true });
+    assert.equal(dirty.files["src/app.ts"]!.gitDirty, true);
+    const dirtyHash = dirty.files["src/app.ts"]!.hash;
+    const files = dirty.stats.files;
+
+    writeFileSync(join(cwd, "src/other.ts"), "export const other = 2;\n");
+    git(cwd, ["add", "src/other.ts"]);
+    git(cwd, ["commit", "-m", "update other"]);
+
+    const afterCommit = buildIndex(cwd, { write: true });
+    assert.equal(afterCommit.stats.filesRead, 1);
+    assert.equal(afterCommit.stats.filesHashed, 1);
+    assert.equal(afterCommit.stats.parsedFiles, 1);
+    assert.equal(afterCommit.stats.astParses, 1);
+    assert.equal(afterCommit.stats.metadataCacheHits, files - 1);
+    assert.equal(afterCommit.stats.metadataCacheMisses, 1);
+    assert.equal(afterCommit.files["src/app.ts"]!.gitDirty, true);
+    assert.equal(afterCommit.files["src/app.ts"]!.hash, dirtyHash);
+    assert.notEqual(afterCommit.files["src/other.ts"]!.hash, dirty.files["src/other.ts"]!.hash);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("further modification of an already dirty file is detected and reanalyzed", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "dirty-edit-fixture" }),
+      "src/app.ts": "export function app() { return 1; }\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    buildIndex(cwd, { write: true });
+
+    writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 2; }\n");
+    const firstDirty = buildIndex(cwd, { write: true });
+    const firstHash = firstDirty.files["src/app.ts"]!.hash;
+
+    writeFileSync(
+      join(cwd, "src/app.ts"),
+      "export function app() { return 333; }\nexport const extra = true;\n",
+    );
+    const secondDirty = buildIndex(cwd, { write: true });
+    assert.equal(secondDirty.stats.filesRead, 1);
+    assert.equal(secondDirty.stats.filesHashed, 1);
+    assert.equal(secondDirty.stats.parsedFiles, 1);
+    assert.equal(secondDirty.stats.astParses, 1);
+    assert.notEqual(secondDirty.files["src/app.ts"]!.hash, firstHash);
+    assert.ok(
+      secondDirty.files["src/app.ts"]!.symbols.some((s) => s.name === "extra"),
+    );
+    assert.equal(secondDirty.files["src/app.ts"]!.gitDirty, true);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("committing previously indexed dirty content reconciles revision state and then caches", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "dirty-commit-fixture" }),
+      "src/app.ts": "export function app() { return 1; }\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const clean = buildIndex(cwd, { write: true });
+    const files = clean.stats.files;
+
+    writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 42; }\n");
+    const dirty = buildIndex(cwd, { write: true });
+    assert.equal(dirty.files["src/app.ts"]!.gitDirty, true);
+    const dirtyHash = dirty.files["src/app.ts"]!.hash;
+
+    git(cwd, ["add", "src/app.ts"]);
+    git(cwd, ["commit", "-m", "commit indexed dirty content"]);
+    const afterCommit = buildIndex(cwd, { write: true });
+    assert.notEqual(afterCommit.gitRevision, clean.gitRevision);
+    assert.equal(afterCommit.stats.filesRead, 1);
+    assert.equal(afterCommit.stats.filesHashed, 1);
+    assert.equal(afterCommit.stats.parsedFiles, 0);
+    assert.equal(afterCommit.stats.astParses, 0);
+    assert.equal(afterCommit.stats.metadataCacheHits, files - 1);
+    assert.equal(afterCommit.files["src/app.ts"]!.gitDirty, false);
+    assert.equal(afterCommit.files["src/app.ts"]!.hash, dirtyHash);
+
+    const afterCommitCached = buildIndex(cwd, { write: true });
+    assert.equal(afterCommitCached.stats.filesRead, 0);
+    assert.equal(afterCommitCached.stats.filesHashed, 0);
+    assert.equal(afterCommitCached.stats.parsedFiles, 0);
+    assert.equal(afterCommitCached.stats.astParses, 0);
+    assert.equal(afterCommitCached.stats.metadataCacheHits, files);
+    assert.equal(afterCommitCached.files["src/app.ts"]!.gitDirty, false);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("staged but uncommitted changes are detected and then cached", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "staged-fixture" }),
+      "src/app.ts": "export function app() { return 1; }\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const clean = buildIndex(cwd, { write: true });
+    const files = clean.stats.files;
+
+    writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 2; }\n");
+    git(cwd, ["add", "src/app.ts"]);
+    const staged = buildIndex(cwd, { write: true });
+    assert.equal(staged.stats.filesRead, 1);
+    assert.equal(staged.stats.filesHashed, 1);
+    assert.equal(staged.stats.parsedFiles, 1);
+    assert.equal(staged.stats.astParses, 1);
+    assert.equal(staged.files["src/app.ts"]!.gitDirty, true);
+    assert.notEqual(staged.files["src/app.ts"]!.hash, clean.files["src/app.ts"]!.hash);
+
+    const repeatedStaged = buildIndex(cwd, { write: true });
+    assert.equal(repeatedStaged.stats.filesRead, 0);
+    assert.equal(repeatedStaged.stats.filesHashed, 0);
+    assert.equal(repeatedStaged.stats.parsedFiles, 0);
+    assert.equal(repeatedStaged.stats.astParses, 0);
+    assert.equal(repeatedStaged.stats.metadataCacheHits, files);
+    assert.equal(repeatedStaged.files["src/app.ts"]!.gitDirty, true);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("staged and unstaged changes to the same file are detected and cached", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "mixed-status-fixture" }),
+      "src/app.ts": "export function app() { return 1; }\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const clean = buildIndex(cwd, { write: true });
+    const files = clean.stats.files;
+
+    writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 2; }\n");
+    git(cwd, ["add", "src/app.ts"]);
+    const mixedContent =
+      "export function app() { return 3; }\nexport const mixed = true;\n";
+    writeFileSync(join(cwd, "src/app.ts"), mixedContent);
+    const mixed = buildIndex(cwd, { write: true });
+    assert.equal(mixed.stats.filesRead, 1);
+    assert.equal(mixed.stats.filesHashed, 1);
+    assert.equal(mixed.stats.parsedFiles, 1);
+    assert.equal(mixed.stats.astParses, 1);
+    assert.equal(mixed.files["src/app.ts"]!.gitDirty, true);
+    assert.ok(mixed.files["src/app.ts"]!.symbols.some((s) => s.name === "mixed"));
+    assert.notEqual(mixed.files["src/app.ts"]!.hash, clean.files["src/app.ts"]!.hash);
+
+    const repeatedMixed = buildIndex(cwd, { write: true });
+    assert.equal(repeatedMixed.stats.filesRead, 0);
+    assert.equal(repeatedMixed.stats.filesHashed, 0);
+    assert.equal(repeatedMixed.stats.parsedFiles, 0);
+    assert.equal(repeatedMixed.stats.astParses, 0);
+    assert.equal(repeatedMixed.stats.metadataCacheHits, files);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("committed Git rename and deletion update paths, metadata, and cache", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "rename-delete-fixture" }),
+      "src/app/users/route.ts": `export function GET() {\n  return new Response("ok");\n}\n`,
+      "src/removed.ts": "export const removed = 1;\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const first = buildIndex(cwd, { write: true });
+    assert.ok(first.routes.some((r) => r.path === "/users"));
+    assert.ok(first.files["src/removed.ts"]);
+
+    mkdirSync(join(cwd, "src", "app", "accounts"), { recursive: true });
+    git(cwd, ["mv", "src/app/users/route.ts", "src/app/accounts/route.ts"]);
+    git(cwd, ["rm", "src/removed.ts"]);
+    git(cwd, ["commit", "-m", "rename route and delete file"]);
+
+    const second = buildIndex(cwd, { write: true });
+    assert.equal(second.files["src/app/users/route.ts"], undefined);
+    assert.equal(second.files["src/removed.ts"], undefined);
+    const renamed = second.files["src/app/accounts/route.ts"]!;
+    assert.ok(renamed.routes.some((r) => r.method === "GET" && r.path === "/accounts"));
+    assert.equal(second.routes.some((r) => r.path === "/users"), false);
+    assert.ok(second.routes.some((r) => r.path === "/accounts"));
+    assert.equal(second.stats.filesRead, 1);
+    assert.equal(second.stats.filesHashed, 1);
+    assert.equal(second.stats.parsedFiles, 1);
+    assert.equal(second.stats.astParses, 1);
+    assert.equal(second.stats.metadataCacheHits, second.stats.files - 1);
+
+    const unchanged = buildIndex(cwd, { write: true });
+    assert.equal(unchanged.stats.filesRead, 0);
+    assert.equal(unchanged.stats.filesHashed, 0);
+    assert.equal(unchanged.stats.parsedFiles, 0);
+    assert.equal(unchanged.stats.astParses, 0);
+    assert.equal(unchanged.stats.metadataCacheHits, unchanged.stats.files);
+    assert.equal(unchanged.files["src/app/accounts/route.ts"]!.gitDirty, false);
+    assert.ok(unchanged.routes.some((r) => r.path === "/accounts"));
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("missing previous Git revision falls back to conservative content verification", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "missing-baseline-fixture" }),
+      "src/app.ts": "export const app = 1;\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const first = buildIndex(cwd, { write: true });
+
+    const index = readIndex(cwd)!;
+    index.gitRevision = null;
+    assert.equal(writeIndex(cwd, index), true);
+
+    const next = buildIndex(cwd, { write: true });
+    assert.equal(next.stats.filesRead, first.stats.files);
+    assert.equal(next.stats.filesHashed, first.stats.files);
+    assert.equal(next.stats.metadataCacheHits, 0);
+    assert.equal(next.stats.metadataCacheMisses, first.stats.files);
+    assert.equal(next.stats.parsedFiles, 0);
+    assert.equal(next.stats.reusedFiles, first.stats.files);
+    assert.equal(next.gitRevision, first.gitRevision);
+    assert.deepEqual(next.files, first.files);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("NUL-delimited Git diff parsing handles rename and deletion with special filenames", () => {
+  const cwd = makeTempRepo();
+  try {
+    const spacePath = "src/space name.ts";
+    const tabPath = "src/tab\tname.ts";
+    const newlinePath = "src/line\nname.ts";
+    const renamedPath = "src/renamed name.ts";
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "special-filename-fixture" }),
+      [spacePath]: "export const space = 1;\n",
+      [tabPath]: "export const tab = 1;\n",
+      [newlinePath]: "export const line = 1;\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const first = buildIndex(cwd, { write: true });
+    assert.ok(first.files[spacePath]);
+    assert.ok(first.files[tabPath]);
+    assert.ok(first.files[newlinePath]);
+
+    writeFileSync(join(cwd, spacePath), "export const space = 2;\n");
+    git(cwd, ["mv", newlinePath, renamedPath]);
+    git(cwd, ["rm", tabPath]);
+    git(cwd, ["commit", "-m", "modify, rename and delete special paths"]);
+
+    const second = buildIndex(cwd, { write: true });
+    assert.deepEqual(
+      Object.keys(second.files).sort(),
+      ["package.json", renamedPath, spacePath].sort(),
+    );
+    assert.equal(second.files[tabPath], undefined);
+    assert.equal(second.files[newlinePath], undefined);
+    assert.ok(second.files[renamedPath]);
+    assert.equal(second.stats.filesRead, 2);
+    assert.equal(second.stats.filesHashed, 2);
+    assert.equal(second.stats.parsedFiles, 2);
+    assert.equal(second.stats.astParses, 2);
+    assert.equal(second.stats.metadataCacheHits, second.stats.files - 2);
+
+    const unchanged = buildIndex(cwd, { write: true });
+    assert.equal(unchanged.stats.filesRead, 0);
+    assert.equal(unchanged.stats.filesHashed, 0);
+    assert.equal(unchanged.stats.parsedFiles, 0);
+    assert.equal(unchanged.stats.astParses, 0);
+    assert.equal(unchanged.stats.metadataCacheHits, unchanged.stats.files);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});

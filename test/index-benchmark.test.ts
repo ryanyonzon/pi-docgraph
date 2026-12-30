@@ -34,7 +34,10 @@ test("synthetic indexing benchmark reports accurate operations for all scenarios
       "unchanged",
       "single-file-modification",
       "multiple-file-modification",
+      "dirty-working-tree-first-index",
       "repeated-dirty-working-tree",
+      "commit-transition",
+      "post-commit-unchanged",
       "deletion",
       "rename",
       "large-file",
@@ -92,12 +95,48 @@ test("synthetic indexing benchmark reports accurate operations for all scenarios
   assert.equal(multiple.operations.parsedFiles, 5);
   assert.equal(multiple.operations.astParses, 5);
 
+  const firstDirty = byName.get("dirty-working-tree-first-index")!;
+  assert.equal(firstDirty.operations.filesRead, 1);
+  assert.equal(firstDirty.operations.filesHashed, 1);
+  assert.equal(firstDirty.operations.parsedFiles, 1);
+  assert.equal(firstDirty.operations.astParses, 1);
+  assert.equal(
+    firstDirty.operations.metadataCacheHits,
+    firstDirty.operations.filesIndexed - 1,
+  );
+  assert.equal(firstDirty.operations.metadataCacheMisses, 1);
+
   const repeatedDirty = byName.get("repeated-dirty-working-tree")!;
   assert.equal(repeatedDirty.operations.filesRead, 0);
   assert.equal(repeatedDirty.operations.filesHashed, 0);
+  assert.equal(repeatedDirty.operations.parsedFiles, 0);
+  assert.equal(repeatedDirty.operations.astParses, 0);
+  assert.equal(repeatedDirty.operations.metadataCacheMisses, 0);
   assert.equal(
     repeatedDirty.operations.metadataCacheHits,
     repeatedDirty.operations.filesIndexed,
+  );
+
+  const commitTransition = byName.get("commit-transition")!;
+  assert.equal(commitTransition.operations.filesRead, 1);
+  assert.equal(commitTransition.operations.filesHashed, 1);
+  assert.equal(commitTransition.operations.parsedFiles, 0);
+  assert.equal(commitTransition.operations.astParses, 0);
+  assert.equal(
+    commitTransition.operations.metadataCacheHits,
+    commitTransition.operations.filesIndexed - 1,
+  );
+  assert.equal(commitTransition.operations.metadataCacheMisses, 1);
+
+  const postCommitUnchanged = byName.get("post-commit-unchanged")!;
+  assert.equal(postCommitUnchanged.operations.filesRead, 0);
+  assert.equal(postCommitUnchanged.operations.filesHashed, 0);
+  assert.equal(postCommitUnchanged.operations.parsedFiles, 0);
+  assert.equal(postCommitUnchanged.operations.astParses, 0);
+  assert.equal(postCommitUnchanged.operations.metadataCacheMisses, 0);
+  assert.equal(
+    postCommitUnchanged.operations.metadataCacheHits,
+    postCommitUnchanged.operations.filesIndexed,
   );
 
   const deletion = byName.get("deletion")!;
