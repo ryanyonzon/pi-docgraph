@@ -5,6 +5,11 @@ import { mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync 
 import { join } from "node:path";
 
 import { fingerprintSourceFile } from "../src/documents.ts";
+import {
+  getGitChangeSet,
+  getGitDiffSince,
+  getGitObjectFormat,
+} from "../src/git.ts";
 import { buildIndex, readIndex, writeIndex } from "../src/indexer.ts";
 import { makeTempRepo, cleanupTemp, writeAuthFixture, writeFiles } from "./helpers.ts";
 
@@ -986,6 +991,159 @@ test("NUL-delimited Git diff parsing handles rename and deletion with special fi
     assert.equal(unchanged.stats.parsedFiles, 0);
     assert.equal(unchanged.stats.astParses, 0);
     assert.equal(unchanged.stats.metadataCacheHits, unchanged.stats.files);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("SHA-1 Git compatibility preserves full and abbreviated revision metadata", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "sha1-compat-fixture" }),
+      "src/app.ts": "export function app() { return 1; }\n",
+    });
+    initGit(cwd);
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf-8",
+    }).trim();
+    assert.equal(head.length, 40);
+
+    const first = buildIndex(cwd, { write: true });
+    assert.equal(first.gitRevision, head);
+    const files = first.stats.files;
+
+    const unchanged = buildIndex(cwd, { write: true });
+    assert.equal(unchanged.stats.filesRead, 0);
+    assert.equal(unchanged.stats.metadataCacheHits, files);
+
+    const abbreviatedIndex = readIndex(cwd)!;
+    abbreviatedIndex.gitRevision = head.slice(0, 12);
+    assert.equal(writeIndex(cwd, abbreviatedIndex), true);
+    const normalized = buildIndex(cwd, { write: true });
+    assert.equal(normalized.stats.filesRead, 0);
+    assert.equal(normalized.stats.metadataCacheHits, files);
+    assert.equal(normalized.gitRevision, head);
+
+    writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 2; }\n");
+    git(cwd, ["add", "src/app.ts"]);
+    git(cwd, ["commit", "-m", "update app"]);
+    const committedIndex = readIndex(cwd)!;
+    committedIndex.gitRevision = head.slice(0, 7);
+    assert.equal(writeIndex(cwd, committedIndex), true);
+
+    const afterCommit = buildIndex(cwd, { write: true });
+    assert.equal(afterCommit.stats.filesRead, 1);
+    assert.equal(afterCommit.stats.filesHashed, 1);
+    assert.equal(afterCommit.stats.parsedFiles, 1);
+    assert.notEqual(afterCommit.gitRevision, head);
+    assert.equal(
+      afterCommit.gitRevision,
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8" }).trim(),
+    );
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("SHA-256 Git repositories support initialization, change detection, and metadata cache", (t) => {
+  const cwd = makeTempRepo();
+  try {
+    try {
+      git(cwd, ["init", "--object-format=sha256"]);
+    } catch {
+      t.skip(
+        "installed Git does not support SHA-256 repositories (git init --object-format=sha256 failed)",
+      );
+      return;
+    }
+    git(cwd, ["config", "user.email", "test@example.com"]);
+    git(cwd, ["config", "user.name", "Test"]);
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "sha256-fixture" }),
+      "src/app/users/route.ts": `export function GET() {\n  return new Response("ok");\n}\n`,
+      "src/keep.ts": "export const keep = 1;\n",
+      "src/removed.ts": "export const removed = 1;\n",
+    });
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf-8",
+    }).trim();
+    assert.equal(initialHead.length, 64);
+    assert.equal(getGitObjectFormat(cwd), "sha256");
+
+    const first = buildIndex(cwd, { write: true });
+    assert.equal(first.gitRevision, initialHead);
+    assert.match(first.gitRevision!, /^[0-9a-f]{64}$/);
+    assert.ok(first.routes.some((r) => r.path === "/users"));
+    const files = first.stats.files;
+
+    const cached = buildIndex(cwd, { write: true });
+    assert.equal(cached.stats.filesRead, 0);
+    assert.equal(cached.stats.filesHashed, 0);
+    assert.equal(cached.stats.metadataCacheHits, files);
+
+    mkdirSync(join(cwd, "src", "app", "accounts"), { recursive: true });
+    git(cwd, ["mv", "src/app/users/route.ts", "src/app/accounts/route.ts"]);
+    git(cwd, ["rm", "src/removed.ts"]);
+    writeFileSync(join(cwd, "src/keep.ts"), "export const keep = 2;\n");
+    git(cwd, ["add", "src/keep.ts"]);
+    git(cwd, ["commit", "-m", "rename route, delete file, update keep"]);
+    const nextHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf-8",
+    }).trim();
+    assert.equal(nextHead.length, 64);
+
+    const changeSet = getGitChangeSet(cwd, initialHead);
+    assert.equal(changeSet.available, true);
+    assert.equal(changeSet.revision, nextHead);
+    assert.equal(changeSet.reliable, true);
+    assert.deepEqual(changeSet.workingTreePaths, []);
+    assert.deepEqual(changeSet.revisionPaths, [
+      "src/app/accounts/route.ts",
+      "src/app/users/route.ts",
+      "src/keep.ts",
+      "src/removed.ts",
+    ]);
+
+    const fullDiff = getGitDiffSince(cwd, initialHead);
+    const abbreviatedDiff = getGitDiffSince(cwd, initialHead.slice(0, 12));
+    assert.deepEqual(abbreviatedDiff, fullDiff);
+    assert.ok(
+      fullDiff.some(
+        (c) =>
+          c.status === "renamed" &&
+          c.oldPath === "src/app/users/route.ts" &&
+          c.path === "src/app/accounts/route.ts",
+      ),
+    );
+    assert.ok(fullDiff.some((c) => c.status === "deleted" && c.path === "src/removed.ts"));
+
+    const second = buildIndex(cwd, { write: true });
+    assert.equal(second.gitRevision, nextHead);
+    assert.equal(second.files["src/app/users/route.ts"], undefined);
+    assert.equal(second.files["src/removed.ts"], undefined);
+    const renamed = second.files["src/app/accounts/route.ts"]!;
+    assert.ok(renamed.routes.some((r) => r.method === "GET" && r.path === "/accounts"));
+    assert.equal(second.routes.some((r) => r.path === "/users"), false);
+    assert.ok(second.routes.some((r) => r.path === "/accounts"));
+    assert.equal(second.stats.filesRead, 2);
+    assert.equal(second.stats.filesHashed, 2);
+    assert.equal(second.stats.parsedFiles, 2);
+    assert.equal(second.stats.metadataCacheHits, second.stats.files - 2);
+
+    const unchanged = buildIndex(cwd, { write: true });
+    assert.equal(unchanged.stats.filesRead, 0);
+    assert.equal(unchanged.stats.filesHashed, 0);
+    assert.equal(unchanged.stats.parsedFiles, 0);
+    assert.equal(unchanged.stats.metadataCacheHits, unchanged.stats.files);
+    assert.equal(unchanged.gitRevision, nextHead);
   } finally {
     cleanupTemp(cwd);
   }

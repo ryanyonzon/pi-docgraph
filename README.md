@@ -6,7 +6,7 @@
 >
 > **Source of Truth:** Codebase (implementation is authoritative)
 >
-> **Last Updated:** 2026-12-29
+> **Last Updated:** 2026-12-30
 >
 > **Depends On:** None
 >
@@ -25,7 +25,7 @@ Core principle: **code is always the source of truth**. Documentation explains a
 - **Verify** documentation against implementation: `docgraph_sync` compares source fingerprints, validates files/symbols/links, identifies affected docs, and reports structural issues separately from semantic review.
 - **Optimize** context: progressive `docgraph_read` modes (`summary`, `headings`, `section`, `relevant`, `full`), minimal automatic context injection, incremental indexing, and bounded responses.
 
-Indexing is deterministic and incremental: unchanged same-path files reuse validated metadata cache, Git repositories track committed changes since the stored revision separately from working-tree/staged status, so previously indexed unchanged dirty files stay cached while committed changes and dirty-state transitions are verified; changed files verify content hashes, renamed/moved or extension-changed paths are re-analyzed (analysis can depend on path, extension, and directory structure), and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. Parsed package/workspace/config metadata is cached by content fingerprint and validated with file metadata. Indexing statistics distinguish primary source/config content reads and hashes/AST parses from ancillary metadata reads and filesystem metadata operations. No embeddings, vector databases, semantic search services, or external inference APIs are used.
+Indexing is deterministic and incremental: unchanged same-path files reuse validated metadata cache, Git repositories detect SHA-1 or SHA-256 object formats, resolve stored commit IDs through Git (including unambiguous abbreviations) and track committed changes since the stored revision separately from working-tree/staged status, so previously indexed unchanged dirty files stay cached while committed changes and dirty-state transitions are verified; invalid or incompatible Git baselines fall back to conservative content verification; changed files verify content hashes, renamed/moved or extension-changed paths are re-analyzed (analysis can depend on path, extension, and directory structure), and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. Parsed package/workspace/config metadata is cached by content fingerprint and validated with file metadata. Indexing statistics distinguish primary source/config content reads and hashes/AST parses from ancillary metadata reads and filesystem metadata operations. No embeddings, vector databases, semantic search services, or external inference APIs are used.
 
 ## Installation
 

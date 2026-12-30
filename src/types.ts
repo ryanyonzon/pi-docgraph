@@ -85,7 +85,7 @@ export interface DocumentRecord {
 export interface Manifest {
   version: number;
   generatedAt: string;
-  /** Git revision at the last sync/index, used for change detection. */
+  /** Canonical Git commit ID (SHA-1 or SHA-256) at the last sync/index. */
   revision: string | null;
   documents: Record<string, DocumentRecord>;
 }
@@ -280,7 +280,7 @@ export interface IndexingStats {
 export interface ProjectIndex {
   version: number;
   generatedAt: string;
-  /** Git HEAD revision at indexing time, used for incremental change detection. */
+  /** Canonical full Git HEAD commit ID (40-char SHA-1 or 64-char SHA-256). */
   gitRevision: string | null;
   /** Hash of index-affecting configuration (exclusions and analysis limits). */
   configHash: string;

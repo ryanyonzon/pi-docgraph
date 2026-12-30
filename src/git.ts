@@ -12,7 +12,17 @@ export interface ChangedFile {
   untracked?: boolean;
 }
 
-const REVISION_RE = /^[0-9a-f]{7,40}$/i;
+export type GitObjectFormat = "sha1" | "sha256";
+
+const REVISION_RE: Record<GitObjectFormat, RegExp> = {
+  sha1: /^[0-9a-f]{7,40}$/i,
+  sha256: /^[0-9a-f]{7,64}$/i,
+};
+
+const FULL_REVISION_RE: Record<GitObjectFormat, RegExp> = {
+  sha1: /^[0-9a-f]{40}$/i,
+  sha256: /^[0-9a-f]{64}$/i,
+};
 
 function git(root: string, args: string[]): string | null {
   try {
@@ -27,10 +37,64 @@ function git(root: string, args: string[]): string | null {
   }
 }
 
+/** Detect the repository's stored Git object format. */
+export function getGitObjectFormat(root: string): GitObjectFormat | null {
+  const out = git(root, ["rev-parse", "--show-object-format=storage"]);
+  if (out !== null) {
+    const format = out.trim().toLowerCase();
+    return format === "sha1" || format === "sha256" ? format : null;
+  }
+  // Older Git versions do not support --show-object-format and cannot create
+  // SHA-256 repositories. Fall back only after confirming this is a Git repo.
+  const gitDir = git(root, ["rev-parse", "--git-dir"]);
+  if (gitDir === null || !gitDir.trim()) return null;
+  const configured = git(root, ["config", "--get", "extensions.objectformat"]);
+  const format = configured?.trim().toLowerCase();
+  return format === "sha1" || format === "sha256" ? format : "sha1";
+}
+
+/** Validate a revision string against the repository's object format. */
+export function isValidGitRevision(
+  revision: unknown,
+  format: GitObjectFormat,
+): revision is string {
+  return typeof revision === "string" && REVISION_RE[format].test(revision);
+}
+
+function resolveCommitSpec(root: string, spec: string): string | null {
+  const args = ["rev-parse", "--verify", "--end-of-options", `${spec}^{commit}`];
+  // Keep compatibility with older Git versions lacking --end-of-options. The
+  // spec is either HEAD or a lexically validated hexadecimal revision.
+  const out = git(root, args) ?? git(root, ["rev-parse", "--verify", `${spec}^{commit}`]);
+  const resolved = out?.trim().toLowerCase();
+  return resolved || null;
+}
+
+/**
+ * Resolve a (possibly abbreviated) revision to its canonical full commit ID.
+ * Rejects malformed, incompatible, ambiguous, missing, or non-commit revisions.
+ */
+export function resolveGitRevision(
+  root: string,
+  revision: unknown,
+  format?: GitObjectFormat | null,
+): string | null {
+  const repoFormat = format === undefined ? getGitObjectFormat(root) : format;
+  if (repoFormat !== "sha1" && repoFormat !== "sha256") return null;
+  if (!isValidGitRevision(revision, repoFormat)) return null;
+  const resolved = resolveCommitSpec(root, revision);
+  if (resolved === null || !FULL_REVISION_RE[repoFormat].test(resolved)) return null;
+  return resolved;
+}
+
+function getGitRevisionForFormat(root: string, format: GitObjectFormat): string | null {
+  const revision = resolveCommitSpec(root, "HEAD");
+  return revision !== null && FULL_REVISION_RE[format].test(revision) ? revision : null;
+}
+
 export function getGitRevision(root: string): string | null {
-  const out = git(root, ["rev-parse", "HEAD"]);
-  const rev = out?.trim();
-  return rev && REVISION_RE.test(rev) ? rev : null;
+  const format = getGitObjectFormat(root);
+  return format ? getGitRevisionForFormat(root, format) : null;
 }
 
 function statusKind(x: string, y: string): ChangeStatus | null {
@@ -116,8 +180,9 @@ export function getGitChangedFiles(root: string): ChangedFile[] {
 
 /** Committed tracked changes between `rev` and HEAD (excludes working tree). */
 export function getGitDiffSince(root: string, rev: string): ChangedFile[] {
-  if (!REVISION_RE.test(rev)) return [];
-  const out = git(root, ["diff", "--name-status", "-M", "-z", rev, "HEAD"]);
+  const resolved = resolveGitRevision(root, rev);
+  if (resolved === null) return [];
+  const out = git(root, ["diff", "--name-status", "-M", "-z", resolved, "HEAD"]);
   if (out === null) return [];
   return parseNameStatusZ(out) ?? [];
 }
@@ -166,7 +231,8 @@ export function getGitChangeSet(
     };
   }
 
-  const revision = getGitRevision(root);
+  const format = getGitObjectFormat(root);
+  const revision = format ? getGitRevisionForFormat(root, format) : null;
   const statusRaw = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   if (statusRaw === null) {
     return {
@@ -194,29 +260,35 @@ export function getGitChangeSet(
   } else if (previousRevision === null) {
     // A previous index without a HEAD revision cannot be compared against new commits.
     if (revision !== null) reliable = false;
-  } else if (!REVISION_RE.test(previousRevision)) {
-    reliable = false;
-  } else if (revision === null) {
-    reliable = false;
-  } else if (revision !== previousRevision) {
-    const diffRaw = git(root, [
-      "diff",
-      "--name-status",
-      "-M",
-      "-z",
-      previousRevision,
-      "HEAD",
-    ]);
-    if (diffRaw === null) {
+  } else {
+    // Resolve the persisted baseline through Git. Malformed, incompatible,
+    // ambiguous, missing, or non-commit revisions make the baseline unreliable.
+    const resolvedPrevious =
+      format === null ? null : resolveGitRevision(root, previousRevision, format);
+    if (resolvedPrevious === null) {
       reliable = false;
-    } else {
-      const changes = parseNameStatusZ(diffRaw);
-      if (changes === null) {
+    } else if (revision === null) {
+      reliable = false;
+    } else if (revision !== resolvedPrevious) {
+      const diffRaw = git(root, [
+        "diff",
+        "--name-status",
+        "-M",
+        "-z",
+        resolvedPrevious,
+        "HEAD",
+      ]);
+      if (diffRaw === null) {
         reliable = false;
       } else {
-        for (const change of changes) {
-          revisionChanged.add(change.path);
-          if (change.oldPath) revisionChanged.add(change.oldPath);
+        const changes = parseNameStatusZ(diffRaw);
+        if (changes === null) {
+          reliable = false;
+        } else {
+          for (const change of changes) {
+            revisionChanged.add(change.path);
+            if (change.oldPath) revisionChanged.add(change.oldPath);
+          }
         }
       }
     }
