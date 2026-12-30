@@ -223,18 +223,18 @@ function effectiveDocumentState(
 ): { state: VerificationState; reasons: string[] } {
   const reasons = documentReasons(doc, index);
   const staleReasons: string[] = [];
-  if (stalePaths.has(doc.path)) {
-    staleReasons.push("document changed since last sync");
-  }
   if (doc.documentMetadata) {
     const stat = safeStatFile(root, doc.path);
     if (!stat.ok) staleReasons.push("document metadata unavailable");
     else if (!sameFileMetadata(doc.documentMetadata, stat.metadata)) {
       staleReasons.push("document changed since last sync");
     }
+    // Persisted metadata snapshots match reviewed content; commit-only Git
+    // diff paths are not stale signals while the snapshot still matches.
+  } else if (stalePaths.has(doc.path)) {
+    staleReasons.push("document changed since last sync");
   }
   for (const source of doc.sources) {
-    if (stalePaths.has(source)) staleReasons.push(`${source} changed`);
     const snapshot = doc.sourceMetadata?.[source];
     if (snapshot) {
       const stat = safeStatFile(root, source);
@@ -242,6 +242,8 @@ function effectiveDocumentState(
       else if (!sameFileMetadata(snapshot, stat.metadata)) {
         staleReasons.push(`${source} changed`);
       }
+    } else if (stalePaths.has(source)) {
+      staleReasons.push(`${source} changed`);
     }
     const indexedHash = index.files[source]?.hash;
     if (

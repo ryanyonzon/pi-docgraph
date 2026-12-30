@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs, {
   chmodSync,
   existsSync,
@@ -805,6 +806,68 @@ test("validated search-index cache is bounded and evicts the least-recently-used
     fs.openSync = originalOpenSync;
     syncBuiltinESMExports();
     for (const root of roots) cleanupTemp(root);
+  }
+});
+
+test("committing reviewed document and source changes does not falsely mark them stale", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd, stdio: "ignore" });
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+    git(["add", "."]);
+    git(["commit", "-m", "initial"]);
+    syncService(cwd);
+
+    writeFiles(cwd, {
+      "src/auth/auth.service.ts": "export class AuthService { reviewedBeforeCommit = true; }\n",
+    });
+    writeFileSync(
+      join(cwd, "AGENTS.md"),
+      `${readFileSync(join(cwd, "AGENTS.md"), "utf-8")}\nReviewed note.\n`,
+    );
+    syncService(cwd);
+    reviewService(cwd, ["README.md", "AGENTS.md", "docs/OVERVIEW.md"]);
+    git(["add", "."]);
+    git(["commit", "-m", "reviewed changes"]);
+
+    const status = statusService(cwd);
+    assert.equal(status.report.documents.verified, 3);
+    assert.equal(status.report.documents.needsReview, 0);
+    assert.equal(status.report.needsAttention.length, 0);
+    assert.equal(readDocument(cwd, { path: "AGENTS.md", mode: "summary" }).state, "verified");
+
+    const agentsContext = buildContext(cwd, { query: "AGENTS", budget: 1500 });
+    const agentsDoc = agentsContext.matches
+      .flatMap((m) => m.docs)
+      .find((d) => d.path === "AGENTS.md");
+    assert.ok(agentsDoc);
+    assert.equal(agentsDoc.state, "verified");
+
+    const overviewContext = buildContext(cwd, { query: "authentication", budget: 1500 });
+    const overviewDoc = overviewContext.matches
+      .flatMap((m) => m.docs)
+      .find((d) => d.path === "docs/OVERVIEW.md");
+    assert.ok(overviewDoc);
+    assert.equal(overviewDoc.state, "verified");
+
+    // A real post-review source change must still invalidate the document.
+    writeFiles(cwd, {
+      "src/auth/auth.service.ts": "export class AuthService { changedAfterCommit = true; }\n",
+    });
+    const afterChange = statusService(cwd);
+    assert.ok(afterChange.report.documents.needsReview >= 1);
+    const attention = afterChange.report.needsAttention.find(
+      (d) => d.path === "docs/OVERVIEW.md",
+    );
+    assert.ok(attention);
+    assert.ok(attention.reasons.some((r) => r.includes("auth.service.ts changed")));
+  } finally {
+    cleanupTemp(cwd);
   }
 });
 

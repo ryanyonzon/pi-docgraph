@@ -151,21 +151,20 @@ export function evaluateStatusFreshness(
 
   for (const doc of Object.values(manifest.documents)) {
     const staleReasons: string[] = [];
-    if (gitPaths.has(doc.path)) staleReasons.push("document changed since last sync");
     if (doc.documentMetadata) {
       const stat = safeStatFile(root, doc.path);
       if (!stat.ok) staleReasons.push("document metadata unavailable");
       else if (!sameFileMetadata(doc.documentMetadata, stat.metadata)) {
         staleReasons.push("document changed since last sync");
       }
+      // Metadata snapshots reflect reviewed content: a later commit of the
+      // same unchanged file must not mark it stale simply via Git revision diff.
+    } else if (gitPaths.has(doc.path)) {
+      staleReasons.push("document changed since last sync");
     }
 
     for (const source of doc.sources) {
       let sourceChanged = false;
-      if (gitPaths.has(source)) {
-        sourceChanged = true;
-        staleReasons.push(`${source} changed`);
-      }
       const indexedHash = index.files[source]?.hash;
       if (
         indexedHash &&
@@ -191,6 +190,9 @@ export function evaluateStatusFreshness(
           staleReasons.push(`${source} changed`);
           addManifestChange(source, "modified");
         }
+      } else if (gitPaths.has(source)) {
+        sourceChanged = true;
+        staleReasons.push(`${source} changed`);
       }
       if (sourceChanged) addManifestChange(source, "modified");
     }
