@@ -244,6 +244,8 @@ export interface SearchIndexingStats {
   filesSkipped: number;
   /** Source content bytes read or tokenized for search analysis. */
   bytesProcessed: number;
+  /** Additional source content reads performed solely for search indexing. */
+  sourceReads: number;
   /** Search metadata/content cache hits. */
   cacheHits: number;
   /** Search metadata/content cache misses. */

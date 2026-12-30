@@ -139,6 +139,8 @@ project/
 - repository-relative file fingerprints and filesystem cache metadata (no duplicated source content)
 - inverted term postings with line numbers and token positions for snippet ranges and exact-phrase checks
 - skipped oversized files with reason metadata; binary/secret/excluded/ignored files are not indexed
+- content is sanitized in memory before tokenization so recognized inline credentials and private-key blocks do not enter postings
+- structural, path, posting, and main-index cross-reference validation rejects inconsistent or corrupted indexes before use
 
 `.docgraph/manifest.json` tracks documentation:
 
@@ -182,10 +184,12 @@ Structural validation (file existence, symbols, links, fingerprints, index integ
 
 - Content: existing indexed code/config files plus explicit text implementation extensions (`.sql`, `.json`, `.yaml`, `.yml`, `.toml`, shell scripts); markdown docs remain in the manifest, and the scanner's gitignore/exclusion/secret/binary/symlink rules apply before content is considered.
 - Tokenization: case-insensitive camelCase/PascalCase/snake_case/kebab-case/acronym splitting with a small conservative stopword list. Negation/exclusion terms (`not`, `no`, `never`, `without`, `except`, `only`) are preserved. No stemmer, NLP, embeddings, or LLM.
+- Inline secret protection: deterministic pattern-based sanitization removes recognized provider tokens, sensitive assignment values (JSON/YAML/TOML/env/code), authorization headers/schemes, URL credentials and sensitive query parameters, and multiline PEM private-key blocks before tokenization. Line structure is preserved and original source files are never modified. This is pattern-based protection, not a comprehensive secret scanner; ordinary identifiers, UUIDs, commit hashes, checksums, and configuration values are preserved.
 - Ranking: deterministic BM25-style term scoring with query-term coverage, exact phrase/identifier bonuses, exact symbol and path bonuses, test-file down-weighting, and stable score/path/line tie-breaking. Noise filtering requires multiple query terms, minimum coverage/score, and bounded results/snippets with overlapping ranges merged.
-- Incremental lifecycle: new/modified/deleted/renamed files update only affected postings using the same metadata/Git/fingerprint caches as the structural index. Analyzer, schema, config/exclusion, or index corruption invalidates safely; search index persistence is atomic and failure is reported before the project index is marked current.
+- Incremental lifecycle: new/modified/deleted/renamed files update only affected postings using the same metadata/Git/fingerprint caches as the structural index. Analyzer (including sanitization behavior), schema, config/exclusion, path/posting integrity, fingerprint/reference consistency, or corruption failures reject the index safely; incompatible indexes are rebuilt with the current sanitized pipeline. Search index persistence is atomic and failure is reported before the project index is marked current; a failed rebuild is never treated as a valid current index.
 - Limits and privacy: source content is never duplicated into the index; retrieval returns line references and does not reread source files. Large files above `indexing.maxAnalysisBytes` are fingerprinted structurally where applicable but skipped from search and recorded as skipped. Secret/credential files, symlink aliases, binaries, ignored files, and generated metadata never enter the index.
-- Limitation: lexical matching cannot infer synonyms or semantic intent. If a query uses words absent from source content and metadata, no match is returned; the response explicitly reports when no sufficiently relevant lexical matches exist. Use Pi's `read` tool to inspect the referenced source lines.
+- Corruption recovery: missing, corrupt, schema/analyzer-incompatible, or internally inconsistent search indexes are rebuilt in memory for the requesting context query; `sync`/`init` persist repairs atomically. Normal structural and lexical retrieval performs zero source-content reads; exceptional in-memory recovery that must reread source content reports those reads in `ContextResult.search.sourceReads`.
+- Limitation: lexical matching cannot infer synonyms or semantic intent. If a query uses words absent from source content and metadata, no match is returned; the response explicitly reports when no sufficiently relevant lexical matches exist. Search results provide paths, line ranges, and retrieval evidence; they do not automatically return source-code snippets. Use Pi's `read` tool to inspect the referenced source lines.
 
 ## Progressive reading
 
@@ -214,6 +218,7 @@ Runtime metrics (where practical) record: tool response size/token estimates, co
 - Repository-root containment checks reject absolute paths, `..` traversal, NUL bytes, and symlinks escaping the root.
 - Writes are restricted to `.docgraph/*` generated metadata and new approved docs (`README.md`, `AGENTS.md`, `docs/**/*.md`). Existing docs are never overwritten. Source files are never modified.
 - Secrets and credential files (`.env*` except examples, keys, certificates, credential files, `.aws`/`.ssh`) are excluded from discovery, structural indexing, and source-content search indexing.
+- Inline source content is sanitized in memory before search tokenization to remove recognized credential patterns and private-key blocks; this is deterministic pattern-based protection, not comprehensive secret scanning.
 - Only environment variable **names** are indexed, never values.
 - `.gitignore` and configured exclusions are respected; symlinked directories are not followed; binaries and lockfiles are skipped.
 - Streaming file hashing uses the same containment, symlink, secret, and binary checks as normal reads.
@@ -232,7 +237,7 @@ npm run benchmark:index  # synthetic indexing benchmark (repeated measurements)
 
 Testing is mandatory and validation should match risk: focused tests during development, broader regression tests for substantial or shared changes, and `npm run check`, `npm run test:types`, and `npm run build` as applicable. TDD is encouraged for bug fixes, core logic, and security-sensitive work, but is not required for documentation or low-risk changes. See [AGENTS.md](AGENTS.md) for the full testing and validation guidelines.
 
-Project structure: `src/index.ts` registers 4 tools, 4 commands, and 2 event handlers. Core modules cover discovery/indexing (`scan.ts`, `indexer.ts`, `file-policy.ts`, `languages/`), lexical search (`search-text.ts`, `search-index.ts`, `search-query.ts`), markdown/docs (`markdown.ts`, `documents.ts`), sync/health (`sync.ts`, `health.ts`), retrieval (`context.ts`, `read.ts`), security (`security.ts`), config/metrics/benchmark, CLI (`cli.ts`), and Pi integration (`tools/`, `commands/`, `events/`). See [docs/OVERVIEW.md](docs/OVERVIEW.md).
+Project structure: `src/index.ts` registers 4 tools, 4 commands, and 2 event handlers. Core modules cover discovery/indexing (`scan.ts`, `indexer.ts`, `file-policy.ts`, `languages/`), lexical search (`search-text.ts`, `secret-sanitizer.ts`, `search-index.ts`, `search-query.ts`), markdown/docs (`markdown.ts`, `documents.ts`), sync/health (`sync.ts`, `health.ts`), retrieval (`context.ts`, `read.ts`), security (`security.ts`), config/metrics/benchmark, CLI (`cli.ts`), and Pi integration (`tools/`, `commands/`, `events/`). See [docs/OVERVIEW.md](docs/OVERVIEW.md).
 
 ## Documentation
 

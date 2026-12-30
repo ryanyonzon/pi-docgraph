@@ -404,6 +404,7 @@ function emptySearchIndexingStats(): SearchIndexingStats {
     filesRemoved: 0,
     filesSkipped: 0,
     bytesProcessed: 0,
+    sourceReads: 0,
     cacheHits: 0,
     cacheMisses: 0,
     indexReads: 0,
@@ -532,10 +533,12 @@ export function buildIndexWithSearch(
   const searchStarted = Date.now();
   let searchIndexReads = 0;
   let searchIndexBytesRead = 0;
+  let searchSourceReads = 0;
   const previousSearch = opts.force
     ? null
     : readSearchIndex(root, {
         config,
+        projectIndex: previous,
         observer,
         onRead(bytes) {
           searchIndexReads++;
@@ -653,6 +656,7 @@ export function buildIndexWithSearch(
           searchAccumulator.skipFile(relPath, "size", scannedFile.size);
         } else {
           const content = safeReadFile(root, relPath, observer);
+          searchSourceReads++;
           if (content === null) {
             searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
           } else if (content.includes("\0")) {
@@ -794,6 +798,7 @@ export function buildIndexWithSearch(
       continue;
     }
     const content = safeReadFile(root, relPath, observer);
+    searchSourceReads++;
     if (content === null) {
       searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
       continue;
@@ -1031,6 +1036,7 @@ export function buildIndexWithSearch(
     ...searchOutcome.stats,
     indexReads: searchIndexReads,
     indexBytesRead: searchIndexBytesRead,
+    sourceReads: searchSourceReads,
     durationMs: Date.now() - searchStarted,
   };
 

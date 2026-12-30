@@ -1,13 +1,46 @@
-import { SEARCH_INDEX_PATH } from "./config.js";
-import type { DocgraphConfig, SearchIndexingStats } from "./types.js";
-import { safeReadFile, writeGenerated, type FsObserver } from "./security.js";
+import { INDEX_PATH, SEARCH_INDEX_PATH } from "./config.js";
+import { isIndexable, isSearchablePath } from "./file-policy.js";
+import {
+  DEFAULT_EXCLUDED_DIRS,
+  isBinaryOrSkipped,
+  isIgnored,
+  parseIgnoreLines,
+} from "./scan.js";
+import {
+  isBinaryPath,
+  isDocPath,
+  isGeneratedPath,
+  isSecretPath,
+  safeReadFile,
+  safeStatFile,
+  validateRepoRelativePath,
+  writeGenerated,
+  type FsObserver,
+} from "./security.js";
+import { sanitizeSearchContent } from "./secret-sanitizer.js";
 import { tokenizeSourceLine } from "./search-text.js";
+import {
+  INDEX_VERSION,
+  type DocgraphConfig,
+  type IndexedFile,
+  type ProjectIndex,
+  type SearchIndexingStats,
+} from "./types.js";
 import { sha256 } from "./utils.js";
 
 /** Bump when the persisted search-index schema changes. */
 export const SEARCH_INDEX_SCHEMA_VERSION = 1;
-/** Bump when tokenization or term normalization changes. */
-export const SEARCH_ANALYZER_VERSION = "1";
+/** Bump when sanitization, tokenization, or term normalization changes. */
+export const SEARCH_ANALYZER_VERSION = "2";
+
+const MAX_SEARCH_INDEX_BYTES = 256 * 1024 * 1024;
+const MAX_SEARCH_FILES = 500_000;
+const MAX_SKIPPED_FILES = 500_000;
+const MAX_SEARCH_TERMS = 2_000_000;
+const MAX_SEARCH_TERM_LENGTH = 512;
+const MAX_POSTINGS_PER_TERM_FILE = 1_000_000;
+const MAX_POSITIONS_PER_POSTING = 1_000_000;
+const MAX_TOTAL_POSTING_OCCURRENCES = 25_000_000;
 
 /** [lineNumber, tokenPositionsWithinFilteredLineTokens]. */
 export type SearchPosting = [number, number[]];
@@ -77,7 +110,11 @@ function ownValue<T>(obj: Record<string, T> | undefined, key: string): T | undef
 
 /** Tokenize source text into line/position postings without storing content. */
 export function tokenizeSourceContent(content: string): TokenizedSource {
-  const lines = content.split(/\r?\n/);
+  // Sanitize recognized inline credentials before any tokenization or
+  // positional indexing. Sanitization preserves line structure and never
+  // persists sanitized content; only tokens/positions are stored.
+  const sanitized = sanitizeSearchContent(content);
+  const lines = sanitized.split(/\r?\n/);
   const postings: Record<string, SearchPosting[]> = Object.create(null);
   let tokens = 0;
 
@@ -112,98 +149,468 @@ export function tokenizeSourceContent(content: string): TokenizedSource {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
-function isValidPosting(value: unknown): value is SearchPosting {
-  if (!Array.isArray(value) || value.length !== 2) return false;
-  const [line, positions] = value;
-  if (typeof line !== "number" || !Number.isInteger(line) || line < 1) return false;
-  if (!Array.isArray(positions)) return false;
-  return positions.every(
-    (p) => typeof p === "number" && Number.isInteger(p) && p >= 0,
+function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isSafePositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isSha256Hash(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isMetadataString(value: unknown): value is string {
+  return typeof value === "string" && /^\d+$/.test(value);
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T/.test(value) &&
+    !Number.isNaN(Date.parse(value))
   );
 }
 
-function validateSearchIndex(value: unknown): value is SearchIndex {
-  if (!isPlainObject(value)) return false;
-  if (value.version !== SEARCH_INDEX_SCHEMA_VERSION) return false;
-  if (value.analyzerVersion !== SEARCH_ANALYZER_VERSION) return false;
-  if (typeof value.configHash !== "string" || typeof value.generatedAt !== "string") {
+function hasOnlyKeys(value: Record<string, unknown>, allowed: Set<string>): boolean {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+const TOP_LEVEL_KEYS = new Set([
+  "version",
+  "analyzerVersion",
+  "configHash",
+  "generatedAt",
+  "files",
+  "skipped",
+  "terms",
+]);
+const FILE_ENTRY_KEYS = new Set([
+  "hash",
+  "analyzerVersion",
+  "size",
+  "lines",
+  "tokens",
+  "mtimeNs",
+  "ctimeNs",
+  "ino",
+  "dev",
+  "gitDirty",
+]);
+const SKIPPED_ENTRY_KEYS = new Set(["reason", "size"]);
+
+export type SearchIndexValidationFailure =
+  | "invalid-schema"
+  | "incompatible-version"
+  | "incompatible-analyzer"
+  | "invalid-config-hash"
+  | "invalid-metadata"
+  | "invalid-files"
+  | "invalid-paths"
+  | "invalid-skipped"
+  | "invalid-terms"
+  | "invalid-postings"
+  | "missing-file-reference"
+  | "fingerprint-mismatch"
+  | "config-mismatch"
+  | "incompatible-project-index"
+  | "limits-exceeded";
+
+export interface SearchIndexValidationOptions {
+  config?: Pick<DocgraphConfig, "exclude" | "indexing">;
+  configHash?: string;
+  projectIndex?: ProjectIndex;
+  root?: string;
+}
+
+type DetailedValidation =
+  | { ok: true; index: SearchIndex }
+  | { ok: false; failure: SearchIndexValidationFailure };
+
+function failure(f: SearchIndexValidationFailure): DetailedValidation {
+  return { ok: false, failure: f };
+}
+
+function validateSearchPath(
+  path: string,
+  ignoreRules: ReturnType<typeof parseIgnoreLines>,
+): boolean {
+  const validated = validateRepoRelativePath(path);
+  if (!validated.ok || validated.path !== path) return false;
+  if (!isSearchablePath(path)) return false;
+  if (
+    isSecretPath(path) ||
+    isBinaryPath(path) ||
+    isGeneratedPath(path) ||
+    isDocPath(path) ||
+    isBinaryOrSkipped(path)
+  ) {
     return false;
   }
-  if (!isPlainObject(value.files) || !isPlainObject(value.skipped) || !isPlainObject(value.terms)) {
-    return false;
+  const segments = path.split("/");
+  if (segments.some((segment) => DEFAULT_EXCLUDED_DIRS.has(segment))) return false;
+  if (isIgnored(path, false, ignoreRules)) return false;
+  for (let i = 1; i < segments.length; i++) {
+    const dir = segments.slice(0, i).join("/");
+    if (isIgnored(dir, true, ignoreRules)) return false;
+  }
+  return true;
+}
+
+function validateSearchIndexDetailed(
+  value: unknown,
+  options: SearchIndexValidationOptions = {},
+): DetailedValidation {
+  if (!isPlainObject(value) || !hasOnlyKeys(value, TOP_LEVEL_KEYS)) {
+    return failure("invalid-schema");
+  }
+  if (value.version !== SEARCH_INDEX_SCHEMA_VERSION) {
+    return failure("incompatible-version");
+  }
+  if (value.analyzerVersion !== SEARCH_ANALYZER_VERSION) {
+    return failure("incompatible-analyzer");
+  }
+  if (!isSha256Hash(value.configHash)) return failure("invalid-config-hash");
+  const expectedConfigHash =
+    options.configHash ?? (options.config ? searchConfigHash(options.config) : undefined);
+  if (expectedConfigHash && value.configHash !== expectedConfigHash) {
+    return failure("config-mismatch");
+  }
+  if (!isIsoTimestamp(value.generatedAt)) return failure("invalid-metadata");
+  if (
+    !isPlainObject(value.files) ||
+    !isPlainObject(value.skipped) ||
+    !isPlainObject(value.terms)
+  ) {
+    return failure("invalid-schema");
   }
 
-  for (const entry of Object.values(value.files)) {
-    if (!isPlainObject(entry)) return false;
+  const ignoreRules = [
+    ...parseIgnoreLines(options.projectIndex?.metadataCache?.ignoreFile?.lines ?? []),
+    ...parseIgnoreLines(options.config?.exclude ?? []),
+  ];
+
+  const fileKeys = Object.keys(value.files);
+  if (fileKeys.length > MAX_SEARCH_FILES) return failure("limits-exceeded");
+  const fileEntries = new Map<string, SearchIndexedFile>();
+  for (const path of fileKeys) {
+    if (!validateSearchPath(path, ignoreRules)) return failure("invalid-paths");
+    const entry = value.files[path];
+    if (!isPlainObject(entry) || !hasOnlyKeys(entry, FILE_ENTRY_KEYS)) {
+      return failure("invalid-files");
+    }
     if (
-      typeof entry.hash !== "string" ||
-      typeof entry.analyzerVersion !== "string" ||
-      typeof entry.size !== "number" ||
-      typeof entry.lines !== "number" ||
-      typeof entry.tokens !== "number"
+      !isSha256Hash(entry.hash) ||
+      entry.analyzerVersion !== SEARCH_ANALYZER_VERSION ||
+      !isSafeNonNegativeInteger(entry.size) ||
+      !isSafePositiveInteger(entry.lines) ||
+      !isSafeNonNegativeInteger(entry.tokens)
     ) {
-      return false;
+      return failure("invalid-files");
     }
     for (const key of ["mtimeNs", "ctimeNs", "ino", "dev"] as const) {
-      if (entry[key] !== undefined && typeof entry[key] !== "string") return false;
+      if (entry[key] !== undefined && !isMetadataString(entry[key])) {
+        return failure("invalid-metadata");
+      }
     }
-    if (entry.gitDirty !== undefined && typeof entry.gitDirty !== "boolean") return false;
+    if (entry.gitDirty !== undefined && typeof entry.gitDirty !== "boolean") {
+      return failure("invalid-metadata");
+    }
+    fileEntries.set(path, entry as unknown as SearchIndexedFile);
   }
 
-  for (const skipped of Object.values(value.skipped)) {
-    if (!isPlainObject(skipped)) return false;
+  const skippedKeys = Object.keys(value.skipped);
+  if (skippedKeys.length > MAX_SKIPPED_FILES) return failure("limits-exceeded");
+  for (const path of skippedKeys) {
+    if (!validateSearchPath(path, ignoreRules)) return failure("invalid-paths");
+    if (fileEntries.has(path)) return failure("invalid-skipped");
+    const entry = value.skipped[path];
+    if (!isPlainObject(entry) || !hasOnlyKeys(entry, SKIPPED_ENTRY_KEYS)) {
+      return failure("invalid-skipped");
+    }
     if (
-      typeof skipped.reason !== "string" ||
-      typeof skipped.size !== "number"
+      (entry.reason !== "size" && entry.reason !== "unreadable") ||
+      !isSafeNonNegativeInteger(entry.size)
     ) {
-      return false;
+      return failure("invalid-skipped");
     }
   }
 
-  for (const filesMap of Object.values(value.terms)) {
-    if (!isPlainObject(filesMap)) return false;
-    for (const postings of Object.values(filesMap)) {
-      if (!Array.isArray(postings) || !postings.every(isValidPosting)) return false;
+  if (options.projectIndex) {
+    if (
+      options.projectIndex.version !== INDEX_VERSION ||
+      !isPlainObject(options.projectIndex.files) ||
+      typeof options.projectIndex.configHash !== "string"
+    ) {
+      return failure("incompatible-project-index");
+    }
+    if (value.configHash !== options.projectIndex.configHash) {
+      return failure("config-mismatch");
+    }
+    const mainFiles = options.projectIndex.files as Record<string, IndexedFile>;
+    for (const [path, entry] of fileEntries) {
+      const mainEntry = ownValue(mainFiles, path);
+      if (isIndexable(path)) {
+        if (!mainEntry || typeof mainEntry !== "object") {
+          return failure("missing-file-reference");
+        }
+        if (
+          typeof mainEntry.hash !== "string" ||
+          mainEntry.hash !== entry.hash ||
+          typeof mainEntry.size !== "number" ||
+          mainEntry.size !== entry.size
+        ) {
+          return failure("fingerprint-mismatch");
+        }
+        for (const key of ["mtimeNs", "ctimeNs", "ino", "dev"] as const) {
+          if (
+            entry[key] !== undefined &&
+            mainEntry[key] !== undefined &&
+            entry[key] !== mainEntry[key]
+          ) {
+            return failure("fingerprint-mismatch");
+          }
+        }
+      } else if (mainEntry) {
+        return failure("missing-file-reference");
+      } else if (options.root) {
+        // Search-only text artifacts are not part of the structural index; use
+        // a containment-checked metadata probe (never a content read) to reject
+        // stale/deleted paths or secret/symlink aliases.
+        const stat = safeStatFile(options.root, path);
+        if (!stat.ok) return failure("missing-file-reference");
+      }
     }
   }
 
-  return true;
+  const termKeys = Object.keys(value.terms);
+  if (termKeys.length > MAX_SEARCH_TERMS) return failure("limits-exceeded");
+  const termPattern = new RegExp(`^[a-z0-9]{2,${MAX_SEARCH_TERM_LENGTH}}$`);
+  const occurrences = new Map<string, number>();
+  let totalOccurrences = 0;
+
+  for (const term of termKeys) {
+    if (!termPattern.test(term)) return failure("invalid-terms");
+    const filesMap = value.terms[term];
+    if (!isPlainObject(filesMap) || Object.keys(filesMap).length === 0) {
+      return failure("invalid-terms");
+    }
+    for (const path of Object.keys(filesMap)) {
+      const entry = fileEntries.get(path);
+      if (!entry) return failure("missing-file-reference");
+      const postings = filesMap[path];
+      if (!Array.isArray(postings) || postings.length === 0) {
+        return failure("invalid-postings");
+      }
+      if (
+        postings.length > MAX_POSTINGS_PER_TERM_FILE ||
+        postings.length > entry.lines
+      ) {
+        return failure("limits-exceeded");
+      }
+      let previousLine = 0;
+      let fileOccurrences = occurrences.get(path) ?? 0;
+      for (const posting of postings) {
+        if (!Array.isArray(posting) || posting.length !== 2) {
+          return failure("invalid-postings");
+        }
+        const [line, positions] = posting as [unknown, unknown];
+        if (!isSafePositiveInteger(line) || line > entry.lines) {
+          return failure("invalid-postings");
+        }
+        if (line <= previousLine) return failure("invalid-postings");
+        previousLine = line;
+        if (!Array.isArray(positions) || positions.length === 0) {
+          return failure("invalid-postings");
+        }
+        if (
+          positions.length > MAX_POSITIONS_PER_POSTING ||
+          positions.length > entry.tokens
+        ) {
+          return failure("limits-exceeded");
+        }
+        let previousPosition = -1;
+        for (const position of positions) {
+          if (
+            !isSafeNonNegativeInteger(position) ||
+            position >= entry.tokens
+          ) {
+            return failure("invalid-postings");
+          }
+          if (position <= previousPosition) return failure("invalid-postings");
+          previousPosition = position;
+        }
+        fileOccurrences += positions.length;
+        totalOccurrences += positions.length;
+        if (
+          fileOccurrences > entry.tokens ||
+          totalOccurrences > MAX_TOTAL_POSTING_OCCURRENCES
+        ) {
+          return failure("limits-exceeded");
+        }
+      }
+      occurrences.set(path, fileOccurrences);
+    }
+  }
+  for (const [path, entry] of fileEntries) {
+    if ((occurrences.get(path) ?? 0) !== entry.tokens) {
+      return failure("invalid-postings");
+    }
+  }
+
+  return { ok: true, index: normalizeSearchIndex(value as unknown as SearchIndex) };
+}
+
+function normalizeSearchIndex(index: SearchIndex): SearchIndex {
+  const files: Record<string, SearchIndexedFile> = Object.create(null);
+  for (const [path, entry] of Object.entries(index.files)) {
+    files[path] = {
+      hash: entry.hash,
+      analyzerVersion: entry.analyzerVersion,
+      size: entry.size,
+      lines: entry.lines,
+      tokens: entry.tokens,
+      ...(entry.mtimeNs !== undefined ? { mtimeNs: entry.mtimeNs } : {}),
+      ...(entry.ctimeNs !== undefined ? { ctimeNs: entry.ctimeNs } : {}),
+      ...(entry.ino !== undefined ? { ino: entry.ino } : {}),
+      ...(entry.dev !== undefined ? { dev: entry.dev } : {}),
+      ...(entry.gitDirty !== undefined ? { gitDirty: entry.gitDirty } : {}),
+    };
+  }
+  const skipped: Record<string, SearchSkippedFile> = Object.create(null);
+  for (const [path, entry] of Object.entries(index.skipped)) {
+    skipped[path] = { reason: entry.reason, size: entry.size };
+  }
+  const terms: Record<string, Record<string, SearchPosting[]>> = Object.create(null);
+  for (const [term, filesMap] of Object.entries(index.terms)) {
+    const normalizedFiles: Record<string, SearchPosting[]> = Object.create(null);
+    for (const [path, postings] of Object.entries(filesMap)) {
+      normalizedFiles[path] = postings.map(([line, positions]) => [
+        line,
+        [...positions],
+      ]);
+    }
+    terms[term] = normalizedFiles;
+  }
+  return {
+    version: index.version,
+    analyzerVersion: index.analyzerVersion,
+    configHash: index.configHash,
+    generatedAt: index.generatedAt,
+    files,
+    skipped,
+    terms,
+  };
+}
+
+/** Validate structural shape, internal posting consistency, and safety rules. */
+export function validateSearchIndex(
+  value: unknown,
+  options: SearchIndexValidationOptions = {},
+): value is SearchIndex {
+  return validateSearchIndexDetailed(value, options).ok;
 }
 
 export interface ReadSearchIndexOptions {
   config?: Pick<DocgraphConfig, "exclude" | "indexing">;
+  /** Validated structural index used for cross-reference checks. */
+  projectIndex?: ProjectIndex | null;
   observer?: FsObserver;
   onRead?: (bytes: number) => void;
 }
 
+export interface SearchIndexReadResult {
+  index: SearchIndex | null;
+  failure:
+    | SearchIndexValidationFailure
+    | "missing"
+    | "corrupt-json"
+    | "index-too-large"
+    | null;
+}
+
+function readProjectIndexForValidation(
+  root: string,
+  observer?: FsObserver,
+): ProjectIndex | null {
+  try {
+    const raw = safeReadFile(root, INDEX_PATH, observer);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isPlainObject(parsed)) return null;
+    if (parsed.version !== INDEX_VERSION) return null;
+    if (typeof parsed.configHash !== "string" || !isPlainObject(parsed.files)) return null;
+    return parsed as unknown as ProjectIndex;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the search index while reporting why an invalid index was rejected. */
+export function readSearchIndexResult(
+  root: string,
+  options: ReadSearchIndexOptions = {},
+): SearchIndexReadResult {
+  try {
+    const raw = safeReadFile(root, SEARCH_INDEX_PATH, options.observer);
+    if (raw === null) return { index: null, failure: "missing" };
+    const bytes = Buffer.byteLength(raw);
+    options.onRead?.(bytes);
+    if (bytes > MAX_SEARCH_INDEX_BYTES) {
+      return { index: null, failure: "index-too-large" };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return { index: null, failure: "corrupt-json" };
+    }
+
+    let projectIndex: ProjectIndex | undefined;
+    if (options.projectIndex !== undefined) {
+      if (options.projectIndex === null) {
+        return { index: null, failure: "incompatible-project-index" };
+      }
+      projectIndex = options.projectIndex;
+    } else {
+      const loaded = readProjectIndexForValidation(root, options.observer);
+      if (!loaded) {
+        return { index: null, failure: "incompatible-project-index" };
+      }
+      projectIndex = loaded;
+    }
+
+    const validated = validateSearchIndexDetailed(parsed, {
+      config: options.config,
+      projectIndex,
+      root,
+    });
+    if (!validated.ok) return { index: null, failure: validated.failure };
+    return { index: validated.index, failure: null };
+  } catch {
+    return { index: null, failure: "missing" };
+  }
+}
+
 /**
  * Read and validate the persisted search index. Missing, corrupt, outdated,
- * or config-incompatible indexes are treated as absent so callers rebuild
- * safely rather than trusting stale data.
+ * inconsistent, or config-incompatible indexes are treated as absent so
+ * callers rebuild safely rather than trusting stale data.
  */
 export function readSearchIndex(
   root: string,
   options: ReadSearchIndexOptions = {},
 ): SearchIndex | null {
-  try {
-    const raw = safeReadFile(root, SEARCH_INDEX_PATH, options.observer);
-    if (raw === null) return null;
-    options.onRead?.(Buffer.byteLength(raw));
-    const parsed = JSON.parse(raw) as unknown;
-    if (!validateSearchIndex(parsed)) return null;
-    if (
-      options.config &&
-      parsed.configHash !== searchConfigHash(options.config)
-    ) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
+  return readSearchIndexResult(root, options).index;
 }
 
 export function writeSearchIndex(root: string, index: SearchIndex): boolean {
@@ -245,7 +652,10 @@ function withMetadata(
 export interface SearchBuildOutcome {
   index: SearchIndex;
   changed: boolean;
-  stats: Omit<SearchIndexingStats, "indexReads" | "indexBytesRead" | "durationMs">;
+  stats: Omit<
+    SearchIndexingStats,
+    "indexReads" | "indexBytesRead" | "durationMs" | "sourceReads"
+  >;
 }
 
 /**

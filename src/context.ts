@@ -391,8 +391,10 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     let indexRead = false;
     let indexBytesRead = 0;
     let recovered = false;
+    let recoveredSourceReads = 0;
     let searchIndex = readSearchIndex(root, {
       config,
+      projectIndex: index,
       onRead(bytes) {
         indexRead = true;
         indexBytesRead += bytes;
@@ -406,6 +408,8 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
       searchIndex = rebuilt.searchIndex;
       effectiveIndex = rebuilt.index;
       recovered = true;
+      recoveredSourceReads =
+        rebuilt.index.stats.filesRead + rebuilt.index.stats.search.sourceReads;
     }
     const result = searchSourceIndex(searchIndex, query, {
       projectIndex: effectiveIndex,
@@ -423,7 +427,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
       indexRead,
       indexBytesRead,
       recovered,
-      sourceReads: 0,
+      sourceReads: recoveredSourceReads,
       durationMs: Date.now() - started,
       empty: result.empty,
     };

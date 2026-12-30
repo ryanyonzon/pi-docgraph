@@ -132,6 +132,46 @@ function normalizeInputPath(relPath: string): string {
   return slashPath;
 }
 
+export type RepoRelativePathValidation =
+  | { ok: true; path: string }
+  | { ok: false; reason: "invalid-path" };
+
+/**
+ * Pure canonical validation of a persisted repository-relative path. Uses the
+ * same input normalization and containment rules as filesystem access checks
+ * without touching the filesystem. Rejects absolute paths, traversal,
+ * backslash separators, control characters, and non-canonical forms.
+ */
+export function validateRepoRelativePath(
+  relPath: unknown,
+): RepoRelativePathValidation {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    return { ok: false, reason: "invalid-path" };
+  }
+  if (relPath.includes("\\") || /[\x00-\x1f\x7f]/.test(relPath)) {
+    return { ok: false, reason: "invalid-path" };
+  }
+  let normalized: string;
+  try {
+    normalized = normalizeInputPath(relPath);
+  } catch {
+    return { ok: false, reason: "invalid-path" };
+  }
+  if (normalized.includes("\\")) return { ok: false, reason: "invalid-path" };
+  const rawSegments = normalized.split("/");
+  if (rawSegments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+    return { ok: false, reason: "invalid-path" };
+  }
+  let canonical: string;
+  try {
+    canonical = canonicalWritePath(normalized);
+  } catch {
+    return { ok: false, reason: "invalid-path" };
+  }
+  if (canonical !== normalized) return { ok: false, reason: "invalid-path" };
+  return { ok: true, path: normalized };
+}
+
 /** Normalize a write destination and reject traversal segments outright. */
 function canonicalWritePath(relPath: string): string {
   const slashPath = normalizeInputPath(relPath);

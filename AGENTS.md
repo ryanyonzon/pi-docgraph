@@ -16,7 +16,7 @@
 
 ## Project Context
 
-`@ryanyonzon/pi-docgraph` is a Pi coding agent extension for AI-native codebase intelligence and documentation. Entry point: `src/index.ts`, registering 4 tools (`docgraph_init`, `docgraph_context`, `docgraph_read`, `docgraph_sync`), 4 slash commands (`/docgraph:init`, `/docgraph:index`, `/docgraph:sync`, `/docgraph:status`), and 2 event handlers (`session_start`, `before_agent_start`). CLI: `src/cli.ts` (bin `pi-docgraph` from `dist/cli.js`). `docgraph_context` combines structural retrieval with deterministic lexical source-content fallback (line ranges via `.docgraph/search-index.json`); it is not semantic search. Architecture: [docs/OVERVIEW.md](docs/OVERVIEW.md).
+`@ryanyonzon/pi-docgraph` is a Pi coding agent extension for AI-native codebase intelligence and documentation. Entry point: `src/index.ts`, registering 4 tools (`docgraph_init`, `docgraph_context`, `docgraph_read`, `docgraph_sync`), 4 slash commands (`/docgraph:init`, `/docgraph:index`, `/docgraph:sync`, `/docgraph:status`), and 2 event handlers (`session_start`, `before_agent_start`). CLI: `src/cli.ts` (bin `pi-docgraph` from `dist/cli.js`). `docgraph_context` combines structural retrieval with deterministic lexical source-content fallback (line ranges via `.docgraph/search-index.json`); it is not semantic search. Search content is sanitized in memory for recognized inline secrets before tokenization, and the persisted search index is structurally and cross-reference validated before use. Normal retrieval returns paths/line ranges without source snippets and performs zero source-content reads; exceptional recovery reads are reported. Architecture: [docs/OVERVIEW.md](docs/OVERVIEW.md).
 
 ## Commands
 
@@ -34,16 +34,17 @@
 - Use `docgraph_read` progressively (`summary`, `headings`, `section`, `relevant`, `full`). `full` is exact original content. Read source files with Pi `read`; `docgraph_read` is documentation-only.
 - Use `docgraph_sync` after implementation changes to detect stale docs and structural issues.
 - Record semantic review only after comparing docs with code: `docgraph_sync` with `action: "review"` and `documents`.
+- Search results return exact paths, line ranges, and retrieval evidence; they do not return source-code snippets. Read referenced lines with Pi `read` when needed.
 - Never treat `Last Updated` or a successful sync as proof of semantic accuracy.
 - Source fingerprints in `.docgraph/manifest.json` and `.docgraph/index.json` are authoritative for change detection.
 
 ## Conventions
 
 - **ESM + strict TypeScript** (NodeNext): production imports use `.js` extensions; tests import `.ts` extensions.
-- One responsibility per file: tools in `src/tools/`, commands in `src/commands/`, events in `src/events/`, shared logic in focused root modules (`security.ts`, `scan.ts`, `indexer.ts`, `file-policy.ts`, `search-text.ts`, `search-index.ts`, `search-query.ts`, `documents.ts`, `markdown.ts`, `sync.ts`, `health.ts`, `context.ts`, `read.ts`, `config.ts`, `metrics.ts`, `scaffold.ts`, `init.ts`, `cli.ts`). Registration functions are named `registerDocgraph*`.
+- One responsibility per file: tools in `src/tools/`, commands in `src/commands/`, events in `src/events/`, shared logic in focused root modules (`security.ts`, `scan.ts`, `indexer.ts`, `file-policy.ts`, `search-text.ts`, `secret-sanitizer.ts`, `search-index.ts`, `search-query.ts`, `documents.ts`, `markdown.ts`, `sync.ts`, `health.ts`, `context.ts`, `read.ts`, `config.ts`, `metrics.ts`, `scaffold.ts`, `init.ts`, `cli.ts`). Registration functions are named `registerDocgraph*`.
 - Language adapters live under `src/languages/`; TypeScript/JavaScript get AST analysis, unsupported languages file-level only.
 - Tests use `node:test` + `node:assert/strict` with helpers from `test/helpers.ts`.
-- **Testing is mandatory; TDD is selective.** Validate every meaningful change in proportion to risk. Prefer behavior-focused tests and the smallest meaningful validation strategy. Search changes must preserve incremental posting correctness, ranking determinism, exact line references, and P1 security/exclusion boundaries.
+- **Testing is mandatory; TDD is selective.** Validate every meaningful change in proportion to risk. Prefer behavior-focused tests and the smallest meaningful validation strategy. Search changes must preserve incremental posting correctness, ranking determinism, exact line references, inline secret sanitization before tokenization, search-index integrity validation, zero-source-read normal retrieval, and P1 security/exclusion boundaries.
 - Conventional commits (`fix:`, `feat:`, `test:`, `docs:`, ...).
 - Codebase is authoritative; update docs when they disagree.
 

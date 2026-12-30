@@ -16,6 +16,7 @@ import { loadConfig } from "../src/config.ts";
 import { benchmarkSyntheticIndexing } from "../src/index-benchmark.ts";
 import { buildIndex, readIndex, readSearchIndex } from "../src/indexer.ts";
 import { initService } from "../src/init.ts";
+import { SEARCH_ANALYZER_VERSION } from "../src/search-index.ts";
 import { searchSourceIndex } from "../src/search-query.ts";
 import { syncService } from "../src/sync.ts";
 import {
@@ -138,7 +139,7 @@ test("search index recovers from corruption and version mismatches; context reco
     const afterAnalyzer = buildIndex(cwd, { write: true });
     assert.ok(afterAnalyzer.stats.search.filesIndexed > 0);
     const fixed = readSearch(cwd)!;
-    assert.equal(fixed.analyzerVersion, "1");
+    assert.equal(fixed.analyzerVersion, SEARCH_ANALYZER_VERSION);
 
     parsed.analyzerVersion = fixed.analyzerVersion;
     parsed.version = 999;
