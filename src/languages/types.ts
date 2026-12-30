@@ -12,6 +12,8 @@ export interface FileAnalysis {
 
 export interface LanguageAdapter {
   id: string;
+  /** Bump when analysis behavior changes to invalidate cached AST results. */
+  version?: string;
   extensions: string[];
   analyze(relPath: string, content: string): FileAnalysis;
 }

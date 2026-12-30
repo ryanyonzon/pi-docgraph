@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { basename, posix } from "node:path";
 
 import { INDEX_PATH, loadConfig } from "./config.js";
-import { scanRepoFiles } from "./scan.js";
-import { safeExists, safeReadFile, writeGenerated } from "./security.js";
-import { analyzeFile, languageForPath } from "./languages/index.js";
+import { getGitChangeSet } from "./git.js";
+import { scanRepoFiles, type ScannedFile } from "./scan.js";
+import { safeExists, safeHashFile, safeReadFile, writeGenerated } from "./security.js";
+import { analyzeFile, analyzerVersionForPath, languageForPath } from "./languages/index.js";
 import type {
   IndexedFile,
   ProjectIndex,
@@ -286,6 +287,47 @@ export interface BuildIndexResult {
   changed: boolean;
 }
 
+function metadataFromScan(file: ScannedFile): Pick<IndexedFile, "mtimeNs" | "ctimeNs" | "ino" | "dev"> {
+  return {
+    mtimeNs: file.mtimeNs,
+    ctimeNs: file.ctimeNs,
+    ino: file.ino,
+    dev: file.dev,
+  };
+}
+
+function metadataMatches(entry: IndexedFile, file: ScannedFile): boolean {
+  return (
+    entry.mtimeNs !== undefined &&
+    entry.mtimeNs === file.mtimeNs &&
+    entry.ctimeNs === file.ctimeNs &&
+    entry.ino === file.ino &&
+    entry.dev === file.dev &&
+    entry.size === file.size
+  );
+}
+
+function indexConfigHash(config: ReturnType<typeof loadConfig>): string {
+  return sha256(
+    JSON.stringify({
+      exclude: config.exclude,
+      maxAnalysisBytes: config.indexing.maxAnalysisBytes,
+    }),
+  );
+}
+
+function emptyAnalysisFor(relPath: string) {
+  return {
+    language: languageForPath(relPath),
+    symbols: [] as SymbolInfo[],
+    imports: [] as string[],
+    exports: [] as string[],
+    routes: [] as RouteInfo[],
+    envVars: [] as string[],
+    models: [] as string[],
+  };
+}
+
 export function readIndex(root: string): ProjectIndex | null {
   try {
     const raw = safeReadFile(root, INDEX_PATH);
@@ -305,9 +347,22 @@ export function writeIndex(root: string, index: ProjectIndex): boolean {
 export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectIndex {
   const started = Date.now();
   const config = loadConfig(root);
-  const previous = opts.force ? null : (opts.previous ?? readIndex(root));
+  const configHash = indexConfigHash(config);
+  let previous = opts.force ? null : (opts.previous ?? readIndex(root));
+  if (previous && (previous.version !== INDEX_VERSION || previous.configHash !== configHash)) {
+    previous = null;
+  }
   const scanned = scanRepoFiles(root, { exclude: config.exclude });
   const allPaths = new Set(scanned.map((f) => f.path));
+  const gitState = getGitChangeSet(
+    root,
+    previous ? (previous.gitRevision ?? null) : undefined,
+  );
+  const gitTrusted = previous !== null && gitState.available && gitState.reliable;
+  const metadataCacheTrusted =
+    previous !== null && (!gitState.available || gitState.reliable);
+  const gitWorkingTreePaths = new Set(gitState.available ? gitState.workingTreePaths : []);
+  const gitRevisionPaths = new Set(gitTrusted ? gitState.revisionPaths : []);
 
   const oldFiles = previous?.files ?? {};
   const reusedByHash = new Map<string, IndexedFile>();
@@ -319,45 +374,114 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
   const files: Record<string, IndexedFile> = {};
   let parsedFiles = 0;
   let reusedFiles = 0;
+  let filesRead = 0;
+  let filesHashed = 0;
+  let metadataCacheHits = 0;
+  let metadataCacheMisses = 0;
+  let skippedAnalysisFiles = 0;
+  const maxAnalysisBytes = config.indexing.maxAnalysisBytes;
 
   for (const scannedFile of scanned) {
     const relPath = scannedFile.path;
     if (!isIndexable(relPath)) continue;
-    const content = safeReadFile(root, relPath);
-    if (content === null) continue;
-    if (content.includes("\0")) continue;
-    const hash = sha256(content);
     const oldSame = oldFiles[relPath];
-    if (oldSame && oldSame.hash === hash) {
-      files[relPath] = { ...oldSame, path: relPath };
+    const analyzerVersion = analyzerVersionForPath(relPath);
+    const metadata = metadataFromScan(scannedFile);
+    const gitDirty = gitState.available ? gitWorkingTreePaths.has(relPath) : undefined;
+    const changedByGit =
+      gitTrusted &&
+      (gitRevisionPaths.has(relPath) ||
+        (oldSame !== undefined && oldSame.gitDirty !== gitDirty));
+
+    // Trusted Git change detection skips unchanged tracked files; otherwise a
+    // validated filesystem metadata cache is the fast path. Changed or
+    // uncertain files always verify their content hash below.
+    if (
+      metadataCacheTrusted &&
+      oldSame &&
+      metadataMatches(oldSame, scannedFile) &&
+      oldSame.analyzerVersion === analyzerVersion &&
+      !changedByGit
+    ) {
+      files[relPath] = {
+        ...oldSame,
+        path: relPath,
+        test: isTestPath(relPath),
+        gitDirty,
+        ...metadata,
+      };
+      usedHashes.add(oldSame.hash);
+      reusedFiles++;
+      metadataCacheHits++;
+      continue;
+    }
+    metadataCacheMisses++;
+
+    const tooLarge = scannedFile.size > maxAnalysisBytes;
+    let hash: string;
+    let byteSize: number;
+    let content: string | null = null;
+    if (tooLarge) {
+      const hashed = safeHashFile(root, relPath);
+      if (!hashed.ok) continue;
+      filesRead++;
+      filesHashed++;
+      hash = hashed.hash;
+      byteSize = hashed.size;
+    } else {
+      content = safeReadFile(root, relPath);
+      if (content === null) continue;
+      filesRead++;
+      if (content.includes("\0")) continue;
+      hash = sha256(content);
+      filesHashed++;
+      byteSize = Buffer.byteLength(content, "utf-8");
+    }
+
+    if (oldSame && oldSame.hash === hash && oldSame.analyzerVersion === analyzerVersion) {
+      files[relPath] = {
+        ...oldSame,
+        path: relPath,
+        size: byteSize,
+        test: isTestPath(relPath),
+        gitDirty,
+        ...metadata,
+      };
       usedHashes.add(hash);
       reusedFiles++;
       continue;
     }
-    const reusedRename = !oldSame && !usedHashes.has(hash) ? reusedByHash.get(hash) : undefined;
-    if (reusedRename) {
-      files[relPath] = { ...reusedRename, path: relPath };
+    const reusedRename =
+      !oldSame && !usedHashes.has(hash) ? reusedByHash.get(hash) : undefined;
+    if (reusedRename && reusedRename.analyzerVersion === analyzerVersion) {
+      files[relPath] = {
+        ...reusedRename,
+        path: relPath,
+        hash,
+        size: byteSize,
+        test: isTestPath(relPath),
+        analyzerVersion,
+        gitDirty,
+        ...metadata,
+      };
       usedHashes.add(hash);
       reusedFiles++;
       continue;
     }
-    const tooLarge = content.length > 512_000;
+
     const analysis = tooLarge
-      ? {
-          language: languageForPath(relPath),
-          symbols: [] as SymbolInfo[],
-          imports: [] as string[],
-          exports: [] as string[],
-          routes: [] as RouteInfo[],
-          envVars: [] as string[],
-          models: [] as string[],
-        }
-      : analyzeFile(relPath, content);
+      ? emptyAnalysisFor(relPath)
+      : analyzeFile(relPath, content!);
+    if (tooLarge) skippedAnalysisFiles++;
+    else parsedFiles++;
     files[relPath] = {
       path: relPath,
       language: analysis.language,
       hash,
-      size: Buffer.byteLength(content, "utf-8"),
+      size: byteSize,
+      ...metadata,
+      analyzerVersion,
+      gitDirty,
       symbols: analysis.symbols,
       imports: analysis.imports,
       exports: analysis.exports,
@@ -367,7 +491,6 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
       test: isTestPath(relPath),
     };
     usedHashes.add(hash);
-    parsedFiles++;
   }
 
   // Validate cached entries still match safe readable files (defensive).
@@ -494,6 +617,8 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
   const index: ProjectIndex = {
     version: INDEX_VERSION,
     generatedAt: new Date().toISOString(),
+    gitRevision: gitState.revision,
+    configHash,
     project: {
       name: rootPkg?.name ?? null,
       version: rootPkg?.version ?? null,
@@ -518,6 +643,11 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
       symbols: symbolCount,
       parsedFiles,
       reusedFiles,
+      filesRead,
+      filesHashed,
+      metadataCacheHits,
+      metadataCacheMisses,
+      skippedAnalysisFiles,
       durationMs: Date.now() - started,
     },
   };

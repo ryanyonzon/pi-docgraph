@@ -25,7 +25,7 @@ Core principle: **code is always the source of truth**. Documentation explains a
 - **Verify** documentation against implementation: `docgraph_sync` compares source fingerprints, validates files/symbols/links, identifies affected docs, and reports structural issues separately from semantic review.
 - **Optimize** context: progressive `docgraph_read` modes (`summary`, `headings`, `section`, `relevant`, `full`), minimal automatic context injection, incremental indexing, and bounded responses.
 
-Indexing is deterministic and incremental. No embeddings, vector databases, semantic search services, or external inference APIs are used.
+Indexing is deterministic and incremental: unchanged files reuse validated metadata cache, Git repositories detect tracked working-tree/staged/committed changes since the stored revision, changed files verify content hashes, and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. No embeddings, vector databases, semantic search services, or external inference APIs are used.
 
 ## Installation
 
@@ -148,11 +148,14 @@ Optional `.docgraph/config.json`:
     "defaultBudget": 1200,
     "maximumBudget": 4000
   },
-  "exclude": ["dist", "generated"]
+  "exclude": ["dist", "generated"],
+  "indexing": {
+    "maxAnalysisBytes": 512000
+  }
 }
 ```
 
-Exclusions are gitignore-style patterns applied in addition to `.gitignore`.
+Exclusions are gitignore-style patterns applied in addition to `.gitignore`. `indexing.maxAnalysisBytes` controls the AST analysis limit; larger files are still fingerprinted via streaming hashes and tracked without symbols.
 
 ## Verification states
 
@@ -192,6 +195,7 @@ Runtime metrics (where practical) record: tool response size/token estimates, co
 - Secrets and credential files (`.env*` except examples, keys, certificates, credential files, `.aws`/`.ssh`) are excluded from discovery and indexing.
 - Only environment variable **names** are indexed, never values.
 - `.gitignore` and configured exclusions are respected; symlinked directories are not followed; binaries and lockfiles are skipped.
+- Streaming file hashing uses the same containment, symlink, secret, and binary checks as normal reads.
 - Unsupported languages get file-level discovery only; no misleading symbol parsing.
 
 ## Development

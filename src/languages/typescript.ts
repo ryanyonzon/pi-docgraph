@@ -111,6 +111,7 @@ function nextRouteFromPath(relPath: string, exportedNames: Set<string>): RouteIn
 
 export const typescriptAdapter: LanguageAdapter = {
   id: "typescript",
+  version: "1",
   extensions: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
   analyze(relPath: string, content: string): FileAnalysis {
     const sourceFile = ts.createSourceFile(

@@ -9,12 +9,13 @@ import {
   validateLinks,
   extractTitle,
 } from "./markdown.js";
-import { isBinaryPath, scanRepoFiles } from "./scan.js";
+import { scanRepoFiles } from "./scan.js";
 import {
   resolveAccessibleRepoPath,
   type AccessibleRepoPath,
   type RepoPathFailureReason,
   safeExists,
+  safeHashFile,
   safeReadFile,
   writeGenerated,
 } from "./security.js";
@@ -220,34 +221,16 @@ function inspectSourcePath(root: string, refPath: string): SourcePathInspection 
 
 /** Fingerprint any readable text source file, independent of AST indexing. */
 export function fingerprintSourceFile(root: string, relPath: string): FingerprintResult {
-  const resolved = resolveAccessibleRepoPath(root, relPath, {
-    requireFile: true,
-    rejectBinary: true,
-  });
-  if (!resolved.ok) {
-    if (resolved.reason === "missing") return { ok: false, reason: "missing" };
+  const hashed = safeHashFile(root, relPath);
+  if (!hashed.ok) {
+    if (hashed.reason === "missing") return { ok: false, reason: "missing" };
     return {
       ok: false,
       reason: "unfingerprintable",
-      message: sourceIssueForFailure(relPath, resolved.reason).message,
+      message: sourceIssueForFailure(relPath, hashed.reason).message,
     };
   }
-  if (isBinaryPath(resolved.path.canonicalPath) || isBinaryPath(relPath)) {
-    return {
-      ok: false,
-      reason: "unfingerprintable",
-      message: `Unfingerprintable source reference: ${relPath} — binary files cannot be fingerprinted`,
-    };
-  }
-  const content = safeReadFile(root, relPath);
-  if (content === null || content.includes("\0")) {
-    return {
-      ok: false,
-      reason: "unfingerprintable",
-      message: `Unfingerprintable source reference: ${relPath}`,
-    };
-  }
-  return { ok: true, hash: sha256(content) };
+  return { ok: true, hash: hashed.hash };
 }
 
 function resolveRefSources(

@@ -15,7 +15,19 @@ export const DEFAULT_CONFIG: DocgraphConfig = {
     maximumBudget: 4000,
   },
   exclude: [],
+  indexing: {
+    maxAnalysisBytes: 512_000,
+  },
 };
+
+function cloneDefaultConfig(): DocgraphConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    context: { ...DEFAULT_CONFIG.context },
+    exclude: [],
+    indexing: { ...DEFAULT_CONFIG.indexing },
+  };
+}
 
 function positiveInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -26,7 +38,7 @@ function positiveInt(value: unknown, fallback: number): number {
 export function loadConfig(root: string): DocgraphConfig {
   try {
     const raw = safeReadFile(root, CONFIG_PATH);
-    if (raw === null) return { ...DEFAULT_CONFIG, context: { ...DEFAULT_CONFIG.context }, exclude: [] };
+    if (raw === null) return cloneDefaultConfig();
     const parsed = JSON.parse(raw) as Partial<DocgraphConfig>;
     const defaultBudget = positiveInt(
       parsed.context?.defaultBudget,
@@ -45,9 +57,15 @@ export function loadConfig(root: string): DocgraphConfig {
       exclude: Array.isArray(parsed.exclude)
         ? parsed.exclude.filter((p): p is string => typeof p === "string" && p.length > 0)
         : [],
+      indexing: {
+        maxAnalysisBytes: positiveInt(
+          parsed.indexing?.maxAnalysisBytes,
+          DEFAULT_CONFIG.indexing.maxAnalysisBytes,
+        ),
+      },
     };
   } catch {
-    return { ...DEFAULT_CONFIG, context: { ...DEFAULT_CONFIG.context }, exclude: [] };
+    return cloneDefaultConfig();
   }
 }
 

@@ -85,6 +85,13 @@ export function benchmarkRepository(root: string, opts: BenchmarkOptions = {}) {
       symbols: index.stats.symbols,
       routes: index.routes.length,
       tests: index.stats.testFiles,
+      parsedFiles: index.stats.parsedFiles,
+      reusedFiles: index.stats.reusedFiles,
+      filesRead: index.stats.filesRead,
+      filesHashed: index.stats.filesHashed,
+      metadataCacheHits: index.stats.metadataCacheHits,
+      metadataCacheMisses: index.stats.metadataCacheMisses,
+      durationMs: index.stats.durationMs,
     },
     toolOverhead: {
       estimatedTokens: toolOverheadTokens,

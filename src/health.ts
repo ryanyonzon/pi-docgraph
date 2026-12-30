@@ -34,6 +34,11 @@ export interface StatusReport {
     routes: number;
     parsedFiles: number;
     reusedFiles: number;
+    filesRead: number;
+    filesHashed: number;
+    metadataCacheHits: number;
+    metadataCacheMisses: number;
+    skippedAnalysisFiles: number;
     durationMs: number;
   };
   needsAttention: DocumentAttention[];
@@ -222,6 +227,11 @@ export function buildStatusReport(
       routes: index.routes.length,
       parsedFiles: index.stats.parsedFiles,
       reusedFiles: index.stats.reusedFiles,
+      filesRead: index.stats.filesRead,
+      filesHashed: index.stats.filesHashed,
+      metadataCacheHits: index.stats.metadataCacheHits,
+      metadataCacheMisses: index.stats.metadataCacheMisses,
+      skippedAnalysisFiles: index.stats.skippedAnalysisFiles,
       durationMs: index.stats.durationMs,
     },
     needsAttention,

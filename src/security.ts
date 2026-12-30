@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -404,6 +408,50 @@ export function safeReadFile(root: string, relPath: string): string | null {
     return readFileSync(resolved.path.canonicalFullPath, "utf-8");
   } catch {
     return null;
+  }
+}
+
+export type SafeHashResult =
+  | { ok: true; hash: string; size: number }
+  | { ok: false; reason: RepoPathFailureReason };
+
+/**
+ * Stream a SHA-256 fingerprint through the same containment, symlink, secret,
+ * and binary checks as safeReadFile, without loading large files into memory.
+ * NUL bytes are treated as binary content even for otherwise text extensions.
+ */
+export function safeHashFile(root: string, relPath: string): SafeHashResult {
+  const resolved = resolveAccessibleRepoPath(root, relPath, {
+    requireFile: true,
+    rejectBinary: true,
+  });
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(resolved.path.canonicalFullPath, "r");
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let size = 0;
+    for (;;) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead <= 0) break;
+      const chunk = buffer.subarray(0, bytesRead);
+      if (chunk.includes(0)) return { ok: false, reason: "binary" };
+      hash.update(chunk);
+      size += bytesRead;
+    }
+    return { ok: true, hash: hash.digest("hex"), size };
+  } catch {
+    return { ok: false, reason: "missing" };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* best-effort close */
+      }
+    }
   }
 }
 

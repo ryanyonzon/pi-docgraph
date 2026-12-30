@@ -151,6 +151,11 @@ export function isBinaryOrSkipped(relPath: string): boolean {
 export interface ScannedFile {
   path: string;
   size: number;
+  /** Precise filesystem metadata for validated incremental cache checks. */
+  mtimeNs?: string;
+  ctimeNs?: string;
+  ino?: string;
+  dev?: string;
 }
 
 export interface ScanOptions {
@@ -193,13 +198,21 @@ export function scanRepoFiles(root: string, opts: ScanOptions = {}): ScannedFile
         if (isIgnored(rel, false, rules)) continue;
         if (isBinaryOrSkipped(rel)) continue;
         if (opts.includeDocs === false && /\.(md|mdx)$/i.test(entry.name)) continue;
-        let size = 0;
+        let stat;
         try {
-          size = lstatSync(join(dirAbs, entry.name)).size;
+          stat = lstatSync(join(dirAbs, entry.name), { bigint: true });
         } catch {
           continue;
         }
-        out.push({ path: rel, size });
+        if (!stat.isFile()) continue;
+        out.push({
+          path: rel,
+          size: Number(stat.size),
+          mtimeNs: stat.mtimeNs.toString(),
+          ctimeNs: stat.ctimeNs.toString(),
+          ino: stat.ino.toString(),
+          dev: stat.dev.toString(),
+        });
       }
     }
   };

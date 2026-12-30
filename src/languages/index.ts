@@ -4,6 +4,17 @@ import { typescriptAdapter } from "./typescript.js";
 
 const adapters: LanguageAdapter[] = [typescriptAdapter];
 
+/** Bump when the analysis/extraction format changes for all adapters. */
+export const INDEX_ANALYSIS_VERSION = 1;
+
+export function analyzerVersionForPath(relPath: string): string {
+  const adapter = getLanguageAdapter(relPath);
+  const implementation = adapter
+    ? `${adapter.id}@${adapter.version ?? "1"}`
+    : "file";
+  return `${INDEX_ANALYSIS_VERSION}:${implementation}`;
+}
+
 export function registerLanguageAdapter(adapter: LanguageAdapter): void {
   if (!adapters.some((a) => a.id === adapter.id)) adapters.push(adapter);
 }

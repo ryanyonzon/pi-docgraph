@@ -1,7 +1,7 @@
 // ── Version constants ─────────────────────────────────────────────────
 
 export const SCHEMA_VERSION = 2;
-export const INDEX_VERSION = 2;
+export const INDEX_VERSION = 3;
 export const MANIFEST_VERSION = 2;
 export const CONFIG_VERSION = 1;
 export const METRICS_VERSION = 1;
@@ -100,6 +100,10 @@ export interface DocgraphConfig {
   };
   /** Extra exclusion patterns (gitignore-style) applied to discovery. */
   exclude: string[];
+  indexing: {
+    /** Files larger than this are fingerprinted without AST analysis. */
+    maxAnalysisBytes: number;
+  };
 }
 
 // ── Codebase index ────────────────────────────────────────────────────
@@ -133,6 +137,15 @@ export interface IndexedFile {
   language: string;
   hash: string;
   size: number;
+  /** Filesystem cache metadata used to avoid unnecessary reads/hashes. */
+  mtimeNs?: string;
+  ctimeNs?: string;
+  ino?: string;
+  dev?: string;
+  /** Adapter/schema analysis version used to invalidate cached AST results. */
+  analyzerVersion?: string;
+  /** Whether this tracked file was dirty relative to HEAD at indexing time. */
+  gitDirty?: boolean;
   symbols: SymbolInfo[];
   imports: string[];
   exports: string[];
@@ -156,6 +169,10 @@ export interface ProjectStack {
 export interface ProjectIndex {
   version: number;
   generatedAt: string;
+  /** Git HEAD revision at indexing time, used for incremental change detection. */
+  gitRevision: string | null;
+  /** Hash of index-affecting configuration (exclusions and analysis limits). */
+  configHash: string;
   project: {
     name: string | null;
     version: string | null;
@@ -182,6 +199,11 @@ export interface ProjectIndex {
     symbols: number;
     parsedFiles: number;
     reusedFiles: number;
+    filesRead: number;
+    filesHashed: number;
+    metadataCacheHits: number;
+    metadataCacheMisses: number;
+    skippedAnalysisFiles: number;
     durationMs: number;
   };
 }
