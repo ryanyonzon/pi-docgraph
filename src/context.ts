@@ -1,9 +1,11 @@
 import { loadConfig, resolveBudget, resolveBudgetMode } from "./config.js";
 import { documentReasons } from "./health.js";
-import { readIndex } from "./indexer.js";
-import { loadManifest } from "./documents.js";
+import { readIndexDetailed } from "./indexer.js";
+import { loadManifestDetailed } from "./documents.js";
 import { slugifyHeading } from "./markdown.js";
-import { gitChangedPathsForBoost } from "./context-git.js";
+import { gitChangedPathsSince } from "./context-git.js";
+import { safeStatFile } from "./security.js";
+import { sameFileMetadata } from "./utils.js";
 import { createBudgetReport, estimateTokens, fitTextToBudget } from "./tokens.js";
 import {
   readSearchIndexResult,
@@ -213,12 +215,61 @@ interface RankedDoc {
   reasons: string[];
 }
 
+function effectiveDocumentState(
+  root: string,
+  doc: DocumentRecord,
+  index: ProjectIndex,
+  stalePaths: Set<string>,
+): { state: VerificationState; reasons: string[] } {
+  const reasons = documentReasons(doc, index);
+  const staleReasons: string[] = [];
+  if (stalePaths.has(doc.path)) {
+    staleReasons.push("document changed since last sync");
+  }
+  if (doc.documentMetadata) {
+    const stat = safeStatFile(root, doc.path);
+    if (!stat.ok) staleReasons.push("document metadata unavailable");
+    else if (!sameFileMetadata(doc.documentMetadata, stat.metadata)) {
+      staleReasons.push("document changed since last sync");
+    }
+  }
+  for (const source of doc.sources) {
+    if (stalePaths.has(source)) staleReasons.push(`${source} changed`);
+    const snapshot = doc.sourceMetadata?.[source];
+    if (snapshot) {
+      const stat = safeStatFile(root, source);
+      if (!stat.ok) staleReasons.push(`${source} removed or unreadable`);
+      else if (!sameFileMetadata(snapshot, stat.metadata)) {
+        staleReasons.push(`${source} changed`);
+      }
+    }
+    const indexedHash = index.files[source]?.hash;
+    if (
+      indexedHash &&
+      doc.sourceFingerprints[source] &&
+      indexedHash !== doc.sourceFingerprints[source]
+    ) {
+      staleReasons.push(`${source} changed`);
+    }
+  }
+  let state = doc.verification.state;
+  if (state === "verified" && staleReasons.length > 0) {
+    state = "needs-review";
+  }
+  return {
+    state,
+    reasons: [...new Set([...reasons, ...staleReasons])],
+  };
+}
+
 function scoreDocs(
+  root: string,
   docs: DocumentRecord[],
   terms: string[],
   topFiles: string[],
   index: ProjectIndex,
   queryNorm: string,
+  stalePaths: Set<string>,
 ): RankedDoc[] {
   const topSet = new Set(topFiles);
   const ranked: RankedDoc[] = [];
@@ -264,14 +315,15 @@ function scoreDocs(
     if (explicit) score += 18;
 
     if (score <= 0) continue;
+    const effective = effectiveDocumentState(root, doc, index, stalePaths);
     ranked.push({
       path: doc.path,
       ...(heading ? { heading } : {}),
       ...(anchor ? { anchor } : {}),
-      state: doc.verification.state,
+      state: effective.state,
       score,
       explicit,
-      reasons: documentReasons(doc, index).slice(0, 2),
+      reasons: effective.reasons.slice(0, 2),
     });
   }
 
@@ -372,11 +424,23 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   const config = loadConfig(root);
   const budget = resolveBudget(config, opts.budget);
   const budgetMode = resolveBudgetMode(config, opts.budgetMode);
-  const index = readIndex(root);
-  if (!index) {
-    throw new Error("Docgraph not initialized. Run docgraph_init first.");
+  const indexLoad = readIndexDetailed(root);
+  if (!indexLoad.index) {
+    if (indexLoad.failure === "missing") {
+      throw new Error("Docgraph not initialized. Run docgraph_init first.");
+    }
+    throw new Error(
+      `Docgraph index is ${indexLoad.failure ?? "unavailable"}; run docgraph_sync or docgraph_init to rebuild it.`,
+    );
   }
-  const manifest = loadManifest(root);
+  const index = indexLoad.index;
+  const manifestLoad = loadManifestDetailed(root);
+  if (manifestLoad.failure && manifestLoad.failure !== "missing") {
+    throw new Error(
+      `Docgraph manifest is ${manifestLoad.failure}; run docgraph_sync or docgraph_init to rebuild it.`,
+    );
+  }
+  const manifest = manifestLoad.manifest;
   const docs = Object.values(manifest?.documents ?? {});
   const modelTerms = tokenizeQuery(query);
 
@@ -427,7 +491,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
 
   const terms = tokenizeQuery(query);
   const queryNorm = query.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-  const changed = gitChangedPathsForBoost(root);
+  const changed = gitChangedPathsSince(root, manifest?.revision ?? null);
 
   const allScoredFiles = Object.values(index.files)
     .map((entry) => {
@@ -452,6 +516,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     const searchRead = readSearchIndexResult(root, {
       config,
       projectIndex: index,
+      projectIndexKey: indexLoad.contentHash,
       onRead(bytes) {
         indexRead = true;
         indexBytesRead += bytes;
@@ -577,7 +642,15 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
 
   const topSourcePaths = combined.map((m) => m.file);
 
-  const allRankedDocs = scoreDocs(docs, terms, topSourcePaths, index, queryNorm);
+  const allRankedDocs = scoreDocs(
+    root,
+    docs,
+    terms,
+    topSourcePaths,
+    index,
+    queryNorm,
+    changed,
+  );
   const rankedDocs = allRankedDocs.slice(0, 6);
   const totalDocCandidates = allRankedDocs.length;
 

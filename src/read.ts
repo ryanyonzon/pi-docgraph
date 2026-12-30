@@ -2,7 +2,7 @@ import { loadConfig, resolveBudget, resolveBudgetMode } from "./config.js";
 import { analyzeDocument, loadManifest } from "./documents.js";
 import { buildIndex, readIndex } from "./indexer.js";
 import { extractSectionBlocks, findSection } from "./markdown.js";
-import { isSecretPath, resolveRepoPath, safeReadFile } from "./security.js";
+import { isSecretPath, resolveRepoPath, safeReadFileBounded } from "./security.js";
 import {
   createBudgetReport,
   estimateTokens,
@@ -170,8 +170,24 @@ export function readDocument(root: string, opts: ReadOptions): ReadResult {
     });
   }
 
-  const raw = safeReadFile(root, path);
-  if (raw === null) {
+  const read = safeReadFileBounded(
+    root,
+    path,
+    config.indexing.maxDocumentBytes,
+  );
+  if (!read.ok) {
+    if (read.reason === "too-large") {
+      const text = `Document exceeds maximum supported size (${config.indexing.maxDocumentBytes} bytes): ${path}`;
+      return finish({
+        path,
+        mode,
+        text,
+        state: null,
+        contentPreserved: true,
+        recoverable: false,
+        error: "too_large",
+      });
+    }
     const text = `Document not found: ${path}`;
     return finish({
       path,
@@ -183,6 +199,7 @@ export function readDocument(root: string, opts: ReadOptions): ReadResult {
       error: "not_found",
     });
   }
+  const raw = read.content;
 
   const index = loadOrBuildIndex(root);
   const manifest = loadManifest(root);
@@ -192,6 +209,7 @@ export function readDocument(root: string, opts: ReadOptions): ReadResult {
     raw,
     index,
     manifest?.documents[path],
+    { maxDocumentBytes: config.indexing.maxDocumentBytes },
   );
   const state = record.verification.state;
 

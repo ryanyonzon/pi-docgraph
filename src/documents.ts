@@ -2,6 +2,7 @@ import { posix } from "node:path";
 
 import { MANIFEST_PATH, loadConfig } from "./config.js";
 import { getGitRevision } from "./git.js";
+import { MAX_METADATA_BYTES } from "./limits.js";
 import {
   parseHeadings,
   parseMarkdownLinks,
@@ -9,19 +10,24 @@ import {
   validateLinks,
   extractTitle,
 } from "./markdown.js";
-import { scanRepoFiles } from "./scan.js";
+import { validateManifest } from "./metadata-validation.js";
+import { scanRepoFiles, scanRepoFilesDetailed } from "./scan.js";
 import {
   resolveAccessibleRepoPath,
   type AccessibleRepoPath,
   type RepoPathFailureReason,
   safeExists,
   safeHashFile,
-  safeReadFile,
+  safeReadFileBounded,
+  safeStatFile,
   writeGenerated,
 } from "./security.js";
 import { sha256 } from "./indexer.js";
 import type {
+  CachedFileMetadata,
+  Diagnostic,
   DocMetadata,
+  DocumentAnalysisStats,
   DocumentRecord,
   DocumentVerification,
   Manifest,
@@ -32,12 +38,53 @@ import type {
 } from "./types.js";
 import { MANIFEST_VERSION } from "./types.js";
 
+export function createDocumentAnalysisStats(): DocumentAnalysisStats {
+  return {
+    documents: 0,
+    documentReads: 0,
+    documentBytesRead: 0,
+    sourceFingerprints: 0,
+    sourceFingerprintCacheHits: 0,
+    directoryScans: 0,
+    unreadableDocuments: 0,
+    oversizedDocuments: 0,
+  };
+}
+
+export interface DocumentAnalysisCache {
+  fingerprints: Map<
+    string,
+    { result: FingerprintResult; metadata?: CachedFileMetadata }
+  >;
+  scanned?: { files: string[]; diagnostics: Diagnostic[] };
+  stats: DocumentAnalysisStats;
+}
+
+export function createDocumentAnalysisCache(
+  stats: DocumentAnalysisStats = createDocumentAnalysisStats(),
+): DocumentAnalysisCache {
+  return { fingerprints: new Map(), stats };
+}
+
+export interface DocumentAnalysisOptions {
+  cache?: DocumentAnalysisCache;
+  maxDocumentBytes?: number;
+}
+
+function scanDocPathsDetailed(root: string, config = loadConfig(root)) {
+  const scan = scanRepoFilesDetailed(root, { exclude: config.exclude });
+  return {
+    paths: scan.files
+      .map((f) => f.path)
+      .filter((p) => /\.(md|mdx)$/i.test(p))
+      .sort(),
+    files: scan.files.map((f) => f.path),
+    diagnostics: scan.diagnostics,
+  };
+}
+
 export function scanDocPaths(root: string): string[] {
-  const config = loadConfig(root);
-  return scanRepoFiles(root, { exclude: config.exclude })
-    .map((f) => f.path)
-    .filter((p) => /\.(md|mdx)$/i.test(p))
-    .sort();
+  return scanDocPathsDetailed(root).paths;
 }
 
 function directorySet(index: ProjectIndex): Set<string> {
@@ -225,17 +272,37 @@ function inspectSourcePath(root: string, refPath: string): SourcePathInspection 
 }
 
 /** Fingerprint any readable text source file, independent of AST indexing. */
-export function fingerprintSourceFile(root: string, relPath: string): FingerprintResult {
-  const hashed = safeHashFile(root, relPath);
-  if (!hashed.ok) {
-    if (hashed.reason === "missing") return { ok: false, reason: "missing" };
-    return {
-      ok: false,
-      reason: "unfingerprintable",
-      message: sourceIssueForFailure(relPath, hashed.reason).message,
-    };
+export function fingerprintSourceFile(
+  root: string,
+  relPath: string,
+  cache?: DocumentAnalysisCache,
+): FingerprintResult {
+  const cached = cache?.fingerprints.get(relPath);
+  if (cached) {
+    if (cache) cache.stats.sourceFingerprintCacheHits++;
+    return cached.result;
   }
-  return { ok: true, hash: hashed.hash };
+  const hashed = safeHashFile(root, relPath);
+  let result: FingerprintResult;
+  let metadata: CachedFileMetadata | undefined;
+  if (!hashed.ok) {
+    result =
+      hashed.reason === "missing"
+        ? { ok: false, reason: "missing" }
+        : {
+            ok: false,
+            reason: "unfingerprintable",
+            message: sourceIssueForFailure(relPath, hashed.reason).message,
+          };
+  } else {
+    result = { ok: true, hash: hashed.hash };
+    metadata = hashed.metadata;
+  }
+  if (cache) {
+    cache.fingerprints.set(relPath, { result, ...(metadata ? { metadata } : {}) });
+    cache.stats.sourceFingerprints++;
+  }
+  return result;
 }
 
 function resolveRefSources(
@@ -255,7 +322,8 @@ function resolveRefSources(
     if (p.startsWith(prefix)) paths.add(p);
   }
   const scanned =
-    scannedPaths ?? scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path);
+    scannedPaths ??
+    scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path);
   for (const p of scanned) {
     if (p.startsWith(prefix) && !/\.(md|mdx)$/i.test(p)) paths.add(p);
   }
@@ -274,6 +342,7 @@ export function validateDocument(
   raw: string,
   refs: SourceRef[],
   index: ProjectIndex,
+  options: DocumentAnalysisOptions = {},
 ): StructuralIssue[] {
   const issues: StructuralIssue[] = [];
 
@@ -290,7 +359,7 @@ export function validateDocument(
         continue;
       }
     } else if (inspected.info.isFile) {
-      const fp = fingerprintSourceFile(root, ref.path);
+      const fp = fingerprintSourceFile(root, ref.path, options.cache);
       if (!fp.ok) {
         issues.push({
           kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
@@ -312,7 +381,9 @@ export function validateDocument(
     }
   }
 
-  issues.push(...validateLinks(raw, sourcePath, root).issues);
+  issues.push(
+    ...validateLinks(raw, sourcePath, root, options.maxDocumentBytes).issues,
+  );
   return issues;
 }
 
@@ -355,12 +426,39 @@ export function defaultVerification(): DocumentVerification {
   };
 }
 
+function ensureScannedPaths(
+  root: string,
+  cache: DocumentAnalysisCache,
+): readonly string[] {
+  if (!cache.scanned) {
+    const scan = scanRepoFilesDetailed(root, { exclude: loadConfig(root).exclude });
+    cache.scanned = {
+      files: scan.files.map((f) => f.path),
+      diagnostics: scan.diagnostics,
+    };
+    cache.stats.directoryScans++;
+  }
+  return cache.scanned.files;
+}
+
+function fingerprintMetadata(
+  root: string,
+  source: string,
+  cache?: DocumentAnalysisCache,
+): CachedFileMetadata | undefined {
+  const cached = cache?.fingerprints.get(source)?.metadata;
+  if (cached) return cached;
+  const stat = safeStatFile(root, source);
+  return stat.ok ? stat.metadata : undefined;
+}
+
 export function analyzeDocument(
   root: string,
   path: string,
   raw: string,
   index: ProjectIndex,
   existing?: DocumentRecord,
+  options: DocumentAnalysisOptions = {},
 ): DocumentRecord {
   const metadata = parseMetadata(raw, path);
   const headings = parseHeadings(raw);
@@ -369,18 +467,30 @@ export function analyzeDocument(
     const inspected = inspectSourcePath(root, r.path);
     return inspected.ok && inspected.info.isDirectory;
   });
-  const scannedPaths = hasDirectoryRef
-    ? scanRepoFiles(root, { exclude: loadConfig(root).exclude }).map((f) => f.path)
-    : undefined;
+  let scannedPaths: readonly string[] | undefined;
+  if (hasDirectoryRef) {
+    if (options.cache) {
+      scannedPaths = ensureScannedPaths(root, options.cache);
+    } else {
+      scannedPaths = scanRepoFiles(root, {
+        exclude: loadConfig(root).exclude,
+      }).map((f) => f.path);
+    }
+  }
+  const maxDocumentBytes =
+    options.maxDocumentBytes ?? loadConfig(root).indexing.maxDocumentBytes;
   const sources = [
     ...new Set(refs.flatMap((r) => resolveRefSources(root, r, index, scannedPaths))),
   ].sort();
   const sourceFingerprints: Record<string, string> = {};
+  const sourceMetadata: Record<string, CachedFileMetadata> = {};
   const fingerprintIssues: StructuralIssue[] = [];
   for (const source of sources) {
-    const fp = fingerprintSourceFile(root, source);
+    const fp = fingerprintSourceFile(root, source, options.cache);
     if (fp.ok) {
       sourceFingerprints[source] = fp.hash;
+      const meta = fingerprintMetadata(root, source, options.cache);
+      if (meta) sourceMetadata[source] = meta;
     } else {
       fingerprintIssues.push({
         kind: fp.reason === "missing" ? "missing-file" : "unfingerprintable-source",
@@ -393,15 +503,24 @@ export function analyzeDocument(
       });
     }
   }
-  const structuralIssues = validateDocument(root, path, raw, refs, index);
+  const structuralIssues = validateDocument(root, path, raw, refs, index, {
+    cache: options.cache,
+    maxDocumentBytes,
+  });
   for (const issue of fingerprintIssues) {
     if (!structuralIssues.some((i) => i.kind === issue.kind && i.target === issue.target)) {
       structuralIssues.push(issue);
     }
   }
   const verification = existing?.verification
-    ? { ...existing.verification, reviewedSources: existing.verification.reviewedSources ? { ...existing.verification.reviewedSources } : null }
+    ? {
+        ...existing.verification,
+        reviewedSources: existing.verification.reviewedSources
+          ? { ...existing.verification.reviewedSources }
+          : null,
+      }
     : defaultVerification();
+  const docStat = safeStatFile(root, path);
   const record: DocumentRecord = {
     path,
     title: extractTitle(raw, path),
@@ -411,6 +530,8 @@ export function analyzeDocument(
     refs,
     sources,
     sourceFingerprints,
+    ...(Object.keys(sourceMetadata).length > 0 ? { sourceMetadata } : {}),
+    ...(docStat.ok ? { documentMetadata: docStat.metadata } : {}),
     verification,
     structural: {
       valid: structuralIssues.length === 0,
@@ -422,38 +543,208 @@ export function analyzeDocument(
   return record;
 }
 
-export function loadManifest(root: string): Manifest | null {
+export type ManifestReadFailure =
+  | "missing"
+  | "corrupt-json"
+  | "too-large"
+  | "unreadable"
+  | "invalid-schema"
+  | "incompatible-version";
+
+export interface ManifestReadResult {
+  manifest: Manifest | null;
+  failure: ManifestReadFailure | null;
+  bytesRead: number;
+}
+
+export function loadManifestDetailed(root: string): ManifestReadResult {
   try {
-    const raw = safeReadFile(root, MANIFEST_PATH);
-    if (raw === null) return null;
-    const parsed = JSON.parse(raw) as Manifest;
-    if (parsed.version !== MANIFEST_VERSION || !parsed.documents) return null;
-    return parsed;
+    const read = safeReadFileBounded(root, MANIFEST_PATH, MAX_METADATA_BYTES);
+    if (!read.ok) {
+      return {
+        manifest: null,
+        failure:
+          read.reason === "too-large"
+            ? "too-large"
+            : read.reason === "missing"
+              ? "missing"
+              : "unreadable",
+        bytesRead: 0,
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(read.content) as unknown;
+    } catch {
+      return { manifest: null, failure: "corrupt-json", bytesRead: read.bytes };
+    }
+    const validated = validateManifest(parsed);
+    if (!validated.ok) {
+      return { manifest: null, failure: validated.reason, bytesRead: read.bytes };
+    }
+    return { manifest: validated.manifest, failure: null, bytesRead: read.bytes };
   } catch {
-    return null;
+    return { manifest: null, failure: "unreadable", bytesRead: 0 };
   }
+}
+
+export function loadManifest(root: string): Manifest | null {
+  return loadManifestDetailed(root).manifest;
 }
 
 export function writeManifest(root: string, manifest: Manifest): boolean {
   return writeGenerated(root, MANIFEST_PATH, JSON.stringify(manifest));
 }
 
+function emptyDocMetadata(): DocMetadata {
+  return {
+    purpose: "",
+    audience: "Both",
+    sourceOfTruth: "Codebase (implementation is authoritative)",
+    lastUpdated: "",
+    dependsOn: [],
+    referencedBy: [],
+    sources: [],
+  };
+}
+
+function placeholderDocument(
+  path: string,
+  issueKind: StructuralIssue["kind"],
+  message: string,
+  index: ProjectIndex,
+): DocumentRecord {
+  const issue: StructuralIssue = { kind: issueKind, target: path, message };
+  const record: DocumentRecord = {
+    path,
+    title: posix.basename(path).replace(/\.md$/i, ""),
+    hash: sha256(""),
+    headings: [],
+    metadata: emptyDocMetadata(),
+    refs: [],
+    sources: [],
+    sourceFingerprints: {},
+    verification: defaultVerification(),
+    structural: {
+      valid: false,
+      issues: [issue],
+      checkedAt: new Date().toISOString(),
+    },
+  };
+  record.verification.state = computeVerificationState(record, index);
+  return record;
+}
+
+function withStructuralIssue(
+  existing: DocumentRecord,
+  path: string,
+  issueKind: StructuralIssue["kind"],
+  message: string,
+  index: ProjectIndex,
+): DocumentRecord {
+  const issue: StructuralIssue = { kind: issueKind, target: path, message };
+  const issues = [
+    ...existing.structural.issues.filter(
+      (i) => !(i.kind === issue.kind && i.target === issue.target),
+    ),
+    issue,
+  ];
+  const record: DocumentRecord = {
+    ...existing,
+    path,
+    verification: {
+      ...existing.verification,
+      reviewedSources: existing.verification.reviewedSources
+        ? { ...existing.verification.reviewedSources }
+        : null,
+    },
+    structural: {
+      valid: false,
+      issues,
+      checkedAt: new Date().toISOString(),
+    },
+  };
+  record.verification.state = computeVerificationState(record, index);
+  return record;
+}
+
+function underDirectory(path: string, dir: string): boolean {
+  if (!dir || dir === ".") return true;
+  return path === dir || path.startsWith(`${dir}/`);
+}
+
 export function buildManifest(
   root: string,
   index: ProjectIndex,
   existing: Manifest | null,
+  stats?: DocumentAnalysisStats,
 ): Manifest {
+  const config = loadConfig(root);
+  const scan = scanDocPathsDetailed(root, config);
+  const analysisStats = stats ?? createDocumentAnalysisStats();
+  Object.assign(analysisStats, createDocumentAnalysisStats());
+  const cache = createDocumentAnalysisCache(analysisStats);
+  cache.scanned = { files: scan.files, diagnostics: scan.diagnostics };
+  analysisStats.directoryScans = 1;
+  analysisStats.documents = scan.paths.length;
+
+  const diagnostics: Diagnostic[] = [...scan.diagnostics];
   const docs: Record<string, DocumentRecord> = {};
-  for (const path of scanDocPaths(root)) {
-    const raw = safeReadFile(root, path);
-    if (raw === null) continue;
-    docs[path] = analyzeDocument(root, path, raw, index, existing?.documents[path]);
+  const maxDocumentBytes = config.indexing.maxDocumentBytes;
+
+  for (const path of scan.paths) {
+    const existingDoc = existing?.documents[path];
+    const read = safeReadFileBounded(root, path, maxDocumentBytes);
+    if (!read.ok) {
+      const oversized = read.reason === "too-large";
+      const kind = oversized ? "oversized-document" : "unreadable-document";
+      const message = oversized
+        ? `Document exceeds maximum supported size (${maxDocumentBytes} bytes): ${path}`
+        : `Cannot read document ${path} (${read.reason}).`;
+      diagnostics.push({ kind, path, code: read.reason, message });
+      if (oversized) analysisStats.oversizedDocuments++;
+      else analysisStats.unreadableDocuments++;
+      docs[path] = existingDoc
+        ? withStructuralIssue(existingDoc, path, kind, message, index)
+        : placeholderDocument(path, kind, message, index);
+      continue;
+    }
+    analysisStats.documentReads++;
+    analysisStats.documentBytesRead += read.bytes;
+    docs[path] = analyzeDocument(root, path, read.content, index, existingDoc, {
+      cache,
+      maxDocumentBytes,
+    });
   }
+
+  // Preserve previously tracked documents whose parent directory could not be
+  // read during this scan instead of silently dropping records/attestations.
+  const unreadableDirs = scan.diagnostics
+    .filter((d) => d.kind === "unreadable-directory")
+    .map((d) => d.path ?? ".");
+  if (existing && unreadableDirs.length > 0) {
+    for (const [path, existingDoc] of Object.entries(existing.documents)) {
+      if (docs[path]) continue;
+      const blockedDir = unreadableDirs.find((dir) => underDirectory(path, dir));
+      if (!blockedDir) continue;
+      const message = `Cannot read document ${path}: directory ${blockedDir} is unreadable.`;
+      docs[path] = withStructuralIssue(
+        existingDoc,
+        path,
+        "unreadable-document",
+        message,
+        index,
+      );
+      analysisStats.unreadableDocuments++;
+    }
+  }
+
   return {
     version: MANIFEST_VERSION,
     generatedAt: new Date().toISOString(),
     revision: getGitRevision(root),
     documents: docs,
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
   };
 }
 

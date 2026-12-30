@@ -7,7 +7,7 @@ import { INITIALIZED_INJECTION } from "./events/injection.js";
 import { summarizeMetrics } from "./metrics.js";
 import { readDocument } from "./read.js";
 import { isInitialized, statusService } from "./sync.js";
-import { safeReadFile } from "./security.js";
+import { safeReadFileBounded } from "./security.js";
 import { TOOL_SPECS } from "./tools/definitions.js";
 import { estimateTokens, TOKEN_ESTIMATOR } from "./tokens.js";
 
@@ -53,7 +53,8 @@ export function benchmarkRepository(root: string, opts: BenchmarkOptions = {}) {
   let rawDocsTokens = 0;
   let summaryDocsTokens = 0;
   for (const path of docPaths) {
-    const raw = safeReadFile(root, path) ?? "";
+    const read = safeReadFileBounded(root, path, config.indexing.maxDocumentBytes);
+    const raw = read.ok ? read.content : "";
     rawDocsTokens += estimateTokens(raw);
     const summary = readDocument(root, { path, mode: "summary", budget: maxBudget });
     summaryDocsTokens += summary.estimatedTokens;

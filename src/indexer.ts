@@ -3,6 +3,13 @@ import { basename, posix } from "node:path";
 import { INDEX_PATH, loadConfigForIndex } from "./config.js";
 import { getGitChangeSet } from "./git.js";
 import {
+  MAX_CONFIG_BYTES,
+  MAX_METADATA_BYTES,
+  MAX_PACKAGE_JSON_BYTES,
+} from "./limits.js";
+import { validateProjectIndex } from "./metadata-validation.js";
+import { withRepoLock } from "./lock.js";
+import {
   isConfigPath,
   isIndexable,
   isSearchablePath,
@@ -14,13 +21,14 @@ import {
   readSearchIndex,
   searchConfigHash,
   writeSearchIndex,
+  type SearchFileMetadata,
   type SearchIndex,
 } from "./search-index.js";
 import { scanRepoFilesDetailed, type ScannedFile } from "./scan.js";
 import {
   safeExists,
   safeHashFile,
-  safeReadFile,
+  safeReadFileBounded,
   safeStatFile,
   writeGenerated,
   type FsObserver,
@@ -32,8 +40,10 @@ import {
   languageForPath,
 } from "./languages/index.js";
 import type {
+  CachedFileMetadata,
   CachedPackageMetadata,
   CachedWorkspaceConfig,
+  Diagnostic,
   DocgraphConfig,
   IndexMetadataCache,
   IndexedFile,
@@ -375,21 +385,83 @@ export interface ReadIndexOptions {
   onRead?: (bytes: number) => void;
 }
 
+export type IndexReadFailure =
+  | "missing"
+  | "corrupt-json"
+  | "too-large"
+  | "unreadable"
+  | "invalid-schema"
+  | "incompatible-version";
+
+export interface IndexReadResult {
+  index: ProjectIndex | null;
+  failure: IndexReadFailure | null;
+  bytesRead: number;
+  contentHash?: string;
+  metadata?: CachedFileMetadata;
+}
+
+export function readIndexDetailed(
+  root: string,
+  options: ReadIndexOptions = {},
+): IndexReadResult {
+  try {
+    const read = safeReadFileBounded(
+      root,
+      INDEX_PATH,
+      MAX_METADATA_BYTES,
+      options.observer,
+    );
+    if (!read.ok) {
+      return {
+        index: null,
+        failure:
+          read.reason === "too-large"
+            ? "too-large"
+            : read.reason === "missing"
+              ? "missing"
+              : "unreadable",
+        bytesRead: 0,
+      };
+    }
+    options.onRead?.(read.bytes);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(read.content) as unknown;
+    } catch {
+      return {
+        index: null,
+        failure: "corrupt-json",
+        bytesRead: read.bytes,
+        metadata: read.metadata,
+      };
+    }
+    const validated = validateProjectIndex(parsed);
+    if (!validated.ok) {
+      return {
+        index: null,
+        failure: validated.reason,
+        bytesRead: read.bytes,
+        metadata: read.metadata,
+      };
+    }
+    return {
+      index: validated.index,
+      failure: null,
+      bytesRead: read.bytes,
+      contentHash: sha256(read.content),
+      metadata: read.metadata,
+    };
+  } catch {
+    return { index: null, failure: "unreadable", bytesRead: 0 };
+  }
+}
+
 export function readIndex(
   root: string,
   options: ReadIndexOptions = {},
 ): ProjectIndex | null {
-  try {
-    const raw = safeReadFile(root, INDEX_PATH, options.observer);
-    if (raw === null) return null;
-    options.onRead?.(Buffer.byteLength(raw));
-    const parsed = JSON.parse(raw) as ProjectIndex;
-    if (parsed.version !== INDEX_VERSION) return null;
-    if (!parsed.metadataCache || typeof parsed.metadataCache !== "object") return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+  return readIndexDetailed(root, options).index;
 }
 
 export function writeIndex(root: string, index: ProjectIndex): boolean {
@@ -514,6 +586,14 @@ export function buildIndexWithSearch(
     ignoreCaches: metadataCache?.ignoreFiles ?? null,
   });
   const scanned = scanResult.files;
+  const diagnostics: Diagnostic[] = [...scanResult.diagnostics];
+  const searchMetaFor = (
+    relPath: string,
+    scannedFile: ScannedFile,
+  ): SearchFileMetadata => {
+    const stat = safeStatFile(root, relPath, observer);
+    return stat.ok ? stat.metadata : scannedFile;
+  };
   stats.configReads += scanResult.ignoreFileStats.reads;
   stats.configCacheHits += scanResult.ignoreFileStats.cacheHits;
   stats.configCacheMisses += scanResult.ignoreFileStats.cacheMisses;
@@ -658,17 +738,27 @@ export function buildIndexWithSearch(
         if (scannedFile.size > maxAnalysisBytes) {
           searchAccumulator.skipFile(relPath, "size", scannedFile);
         } else {
-          const content = safeReadFile(root, relPath, observer);
+          const read = safeReadFileBounded(root, relPath, maxAnalysisBytes, observer);
           searchSourceReads++;
-          if (content === null) {
-            searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
-          } else if (content.includes("\0")) {
+          if (!read.ok) {
+            if (read.reason === "too-large") {
+              searchAccumulator.skipFile(relPath, "size", searchMetaFor(relPath, scannedFile));
+            } else {
+              diagnostics.push({
+                kind: "unreadable-file",
+                path: relPath,
+                code: read.reason,
+                message: `Cannot read searchable file ${relPath} (${read.reason}).`,
+              });
+              searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
+            }
+          } else if (read.content.includes("\0")) {
             searchAccumulator.skipFile(relPath, "binary", scannedFile);
           } else {
             processSearchContent(
               relPath,
-              content,
-              sha256(content),
+              read.content,
+              sha256(read.content),
               scannedFile,
               gitDirty,
             );
@@ -679,13 +769,20 @@ export function buildIndexWithSearch(
     }
     stats.metadataCacheMisses++;
 
-    const tooLarge = scannedFile.size > maxAnalysisBytes;
+    let tooLarge = scannedFile.size > maxAnalysisBytes;
+    let growthRace = false;
     let hash: string;
     let byteSize: number;
     let content: string | null = null;
     if (tooLarge) {
       const hashed = safeHashFile(root, relPath, observer);
       if (!hashed.ok) {
+        diagnostics.push({
+          kind: "unreadable-file",
+          path: relPath,
+          code: hashed.reason,
+          message: `Cannot fingerprint file ${relPath} (${hashed.reason}).`,
+        });
         if (searchable && !searchResolved) {
           searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
         }
@@ -698,33 +795,68 @@ export function buildIndexWithSearch(
       hash = hashed.hash;
       byteSize = hashed.size;
     } else {
-      content = safeReadFile(root, relPath, observer);
-      if (content === null) {
-        if (searchable && !searchResolved) {
-          searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
+      const read = safeReadFileBounded(root, relPath, maxAnalysisBytes, observer);
+      if (!read.ok) {
+        if (read.reason === "too-large") {
+          tooLarge = true;
+          growthRace = true;
+          const hashed = safeHashFile(root, relPath, observer);
+          if (!hashed.ok) {
+            diagnostics.push({
+              kind: "unreadable-file",
+              path: relPath,
+              code: hashed.reason,
+              message: `Cannot fingerprint file ${relPath} (${hashed.reason}).`,
+            });
+            if (searchable && !searchResolved) {
+              searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
+            }
+            continue;
+          }
+          stats.filesRead++;
+          stats.fingerprintReads++;
+          stats.filesHashed++;
+          stats.bytesRead += hashed.size;
+          hash = hashed.hash;
+          byteSize = hashed.size;
+        } else {
+          diagnostics.push({
+            kind: "unreadable-file",
+            path: relPath,
+            code: read.reason,
+            message: `Cannot read indexed file ${relPath} (${read.reason}).`,
+          });
+          if (searchable && !searchResolved) {
+            searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
+          }
+          continue;
         }
-        continue;
-      }
-      stats.filesRead++;
-      const contentBytes = Buffer.byteLength(content, "utf-8");
-      stats.bytesRead += contentBytes;
-      if (content.includes("\0")) {
-        if (searchable && !searchResolved) {
-          searchAccumulator.skipFile(relPath, "binary", scannedFile);
+      } else {
+        content = read.content;
+        stats.filesRead++;
+        stats.bytesRead += read.bytes;
+        if (content.includes("\0")) {
+          if (searchable && !searchResolved) {
+            searchAccumulator.skipFile(relPath, "binary", scannedFile);
+          }
+          continue;
         }
-        continue;
+        if (posix.basename(relPath) === "package.json") {
+          packageJsonContent.set(relPath, content);
+        }
+        hash = sha256(content);
+        stats.filesHashed++;
+        byteSize = read.bytes;
       }
-      if (posix.basename(relPath) === "package.json") {
-        packageJsonContent.set(relPath, content);
-      }
-      hash = sha256(content);
-      stats.filesHashed++;
-      byteSize = contentBytes;
     }
 
     if (searchable && !searchResolved) {
       if (tooLarge) {
-        searchAccumulator.skipFile(relPath, "size", scannedFile);
+        searchAccumulator.skipFile(
+          relPath,
+          "size",
+          growthRace ? searchMetaFor(relPath, scannedFile) : scannedFile,
+        );
       } else {
         processSearchContent(relPath, content!, hash, scannedFile, gitDirty);
       }
@@ -800,17 +932,33 @@ export function buildIndexWithSearch(
       searchAccumulator.skipFile(relPath, "size", scannedFile);
       continue;
     }
-    const content = safeReadFile(root, relPath, observer);
+    const read = safeReadFileBounded(root, relPath, maxAnalysisBytes, observer);
     searchSourceReads++;
-    if (content === null) {
-      searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
+    if (!read.ok) {
+      if (read.reason === "too-large") {
+        searchAccumulator.skipFile(relPath, "size", searchMetaFor(relPath, scannedFile));
+      } else {
+        diagnostics.push({
+          kind: "unreadable-file",
+          path: relPath,
+          code: read.reason,
+          message: `Cannot read searchable file ${relPath} (${read.reason}).`,
+        });
+        searchAccumulator.skipFile(relPath, "unreadable", scannedFile);
+      }
       continue;
     }
-    if (content.includes("\0")) {
+    if (read.content.includes("\0")) {
       searchAccumulator.skipFile(relPath, "binary", scannedFile);
       continue;
     }
-    processSearchContent(relPath, content, sha256(content), scannedFile, gitDirty);
+    processSearchContent(
+      relPath,
+      read.content,
+      sha256(read.content),
+      scannedFile,
+      gitDirty,
+    );
   }
 
   // Validate cached entries still match safe readable files (defensive).
@@ -841,10 +989,18 @@ export function buildIndexWithSearch(
     stats.packageMetadataCacheMisses++;
     let raw: string | null | undefined = packageJsonContent.get(p);
     if (raw === undefined) {
-      raw = safeReadFile(root, p, observer);
-      if (raw !== null) {
+      const read = safeReadFileBounded(root, p, MAX_PACKAGE_JSON_BYTES, observer);
+      raw = read.ok ? read.content : null;
+      if (read.ok) {
         stats.packageMetadataReads++;
-        stats.ancillaryBytesRead += Buffer.byteLength(raw);
+        stats.ancillaryBytesRead += read.bytes;
+      } else if (read.reason !== "missing") {
+        diagnostics.push({
+          kind: read.reason === "too-large" ? "oversized-package-json" : "unreadable-package-json",
+          path: p,
+          code: read.reason,
+          message: `Cannot read package metadata ${p} (${read.reason}).`,
+        });
       }
     }
     const metadata = parsePackageJson(raw ?? null);
@@ -854,12 +1010,14 @@ export function buildIndexWithSearch(
     if (p === "package.json") rootPkg = metadata;
   }
   if (!rootPackageProcessed) {
-    const raw = safeReadFile(root, "package.json", observer);
-    if (raw !== null) {
+    const read = safeReadFileBounded(root, "package.json", MAX_PACKAGE_JSON_BYTES, observer);
+    if (read.ok) {
       stats.packageMetadataReads++;
-      stats.ancillaryBytesRead += Buffer.byteLength(raw);
+      stats.ancillaryBytesRead += read.bytes;
+      rootPkg = parsePackageJson(read.content);
+    } else {
+      rootPkg = null;
     }
-    rootPkg = parsePackageJson(raw);
   }
 
   // Workspace configuration discovery with metadata-validated parsed cache.
@@ -898,10 +1056,11 @@ export function buildIndexWithSearch(
         workspaceConfigCache = { ...cached, gitDirty: wsGitDirty };
       } else {
         stats.workspaceConfigCacheMisses++;
-        const raw = safeReadFile(root, wsPath, observer);
-        if (raw !== null) {
+        const read = safeReadFileBounded(root, wsPath, MAX_CONFIG_BYTES, observer);
+        if (read.ok) {
+          const raw = read.content;
           stats.workspaceConfigReads++;
-          stats.ancillaryBytesRead += Buffer.byteLength(raw);
+          stats.ancillaryBytesRead += read.bytes;
           workspaceGlobsResolved = parseWorkspaceGlobs(raw);
           if (wsMetadata) {
             workspaceConfigCache = {
@@ -914,6 +1073,14 @@ export function buildIndexWithSearch(
           }
         } else {
           workspaceGlobsResolved = [];
+          if (read.reason !== "missing") {
+            diagnostics.push({
+              kind: "unreadable-workspace-config",
+              path: wsPath,
+              code: read.reason,
+              message: `Cannot read workspace config ${wsPath} (${read.reason}).`,
+            });
+          }
         }
       }
     }
@@ -1055,6 +1222,7 @@ export function buildIndexWithSearch(
 
   const index: ProjectIndex = {
     version: INDEX_VERSION,
+    diagnostics,
     generatedAt: new Date().toISOString(),
     gitRevision: gitState.revision,
     configHash,
@@ -1087,19 +1255,23 @@ export function buildIndexWithSearch(
 }
 
 export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectIndex {
-  const built = buildIndexWithSearch(root, opts);
-  if (opts.write !== false) {
-    if (built.searchChanged && !writeSearchIndex(root, built.searchIndex)) {
-      throw new Error(
-        "Failed to persist Docgraph search index (.docgraph/search-index.json). Check repository write permissions.",
-      );
+  const write = opts.write !== false;
+  const run = () => {
+    const built = buildIndexWithSearch(root, opts);
+    if (write) {
+      if (built.searchChanged && !writeSearchIndex(root, built.searchIndex)) {
+        throw new Error(
+          "Failed to persist Docgraph search index (.docgraph/search-index.json). Check repository write permissions.",
+        );
+      }
+      if (!writeIndex(root, built.index)) {
+        throw new Error(
+          "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",
+        );
+      }
     }
-    if (!writeIndex(root, built.index)) {
-      throw new Error(
-        "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",
-      );
-    }
-  }
-  return built.index;
+    return built.index;
+  };
+  return write ? withRepoLock(root, run) : run();
 }
 

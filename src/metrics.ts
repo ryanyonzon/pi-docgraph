@@ -1,5 +1,6 @@
 import { loadConfig, METRICS_PATH } from "./config.js";
-import { safeReadFile, writeGenerated } from "./security.js";
+import { MAX_METRICS_BYTES } from "./limits.js";
+import { safeReadFileBounded, writeGenerated } from "./security.js";
 import { estimateTokens, TOKEN_ESTIMATOR } from "./tokens.js";
 import { METRICS_VERSION } from "./types.js";
 
@@ -127,9 +128,9 @@ function normalizeTotals(raw: Partial<MetricsTotals> | undefined): MetricsTotals
 
 function loadPersistedMetrics(root: string): MetricsData {
   try {
-    const raw = safeReadFile(root, METRICS_PATH);
-    if (raw === null) throw new Error("missing");
-    const parsed = JSON.parse(raw) as Partial<MetricsData>;
+    const read = safeReadFileBounded(root, METRICS_PATH, MAX_METRICS_BYTES);
+    if (!read.ok) throw new Error("missing");
+    const parsed = JSON.parse(read.content) as Partial<MetricsData>;
     if (parsed.version !== METRICS_VERSION || !parsed.totals) throw new Error("bad version");
     return {
       version: METRICS_VERSION,

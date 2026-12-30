@@ -2,14 +2,15 @@ import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { getGitIgnoredPaths, isGitWorktreeRoot } from "./git.js";
+import { MAX_IGNORE_FILE_BYTES } from "./limits.js";
 import {
   isBinaryPath,
   isSecretPath,
-  safeReadFile,
+  safeReadFileBounded,
   safeStatFile,
   type FsObserver,
 } from "./security.js";
-import type { CachedIgnoreFile } from "./types.js";
+import type { CachedIgnoreFile, Diagnostic } from "./types.js";
 import { sameFileMetadata, sha256 } from "./utils.js";
 
 export { isBinaryPath } from "./security.js";
@@ -243,8 +244,13 @@ export function loadIgnoreRules(
     rules.push(...parseIgnoreLines(options.gitignoreLines));
   } else {
     try {
-      const raw = safeReadFile(root, ".gitignore", options.observer);
-      if (raw !== null) rules.push(...parseIgnoreLines(raw.split(/\r?\n/)));
+      const read = safeReadFileBounded(
+        root,
+        ".gitignore",
+        MAX_IGNORE_FILE_BYTES,
+        options.observer,
+      );
+      if (read.ok) rules.push(...parseIgnoreLines(read.content.split(/\r?\n/)));
     } catch {
       /* ignore unreadable .gitignore */
     }
@@ -338,6 +344,14 @@ export interface ScanResult {
   ignoreFileCache: CachedIgnoreFile | null;
   ignoreFilesCache: CachedIgnoreFile[];
   ignoreFileStats: IgnoreFileStats;
+  /** Non-fatal discovery/read failures collected during the scan. */
+  diagnostics: Diagnostic[];
+}
+
+function errorCode(error: unknown): string {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code?: unknown }).code)
+    : "UNKNOWN";
 }
 
 /** Walk the repository deterministically, respecting ignores and safety rules. */
@@ -370,6 +384,7 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
     cacheMisses: 0,
   };
   const cachedByPath = new Map<string, CachedIgnoreFile>();
+  const diagnostics: Diagnostic[] = [];
   const seedCaches =
     opts.ignoreCaches ?? (opts.ignoreCache ? [opts.ignoreCache] : []);
   for (const cached of seedCaches) {
@@ -388,6 +403,14 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
           ignoreFileStats.cacheMisses++;
         }
       }
+      if (stat.reason !== "missing") {
+        diagnostics.push({
+          kind: "unreadable-ignore-file",
+          path: relPath,
+          code: stat.reason,
+          message: `Cannot inspect ignore file ${relPath} (${stat.reason}).`,
+        });
+      }
       return null;
     }
     if (cached && sameFileMetadata(cached.metadata, stat.metadata)) {
@@ -398,8 +421,25 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
     }
     ignoreFileStats.cacheMiss = true;
     ignoreFileStats.cacheMisses++;
-    const raw = safeReadFile(root, relPath, opts.observer);
-    if (raw === null) return null;
+    const read = safeReadFileBounded(
+      root,
+      relPath,
+      MAX_IGNORE_FILE_BYTES,
+      opts.observer,
+    );
+    if (!read.ok) {
+      diagnostics.push({
+        kind: read.reason === "too-large" ? "oversized-ignore-file" : "unreadable-ignore-file",
+        path: relPath,
+        code: read.reason,
+        message:
+          read.reason === "too-large"
+            ? `Ignore file ${relPath} exceeds the supported size limit.`
+            : `Cannot read ignore file ${relPath} (${read.reason}).`,
+      });
+      return null;
+    }
+    const raw = read.content;
     const lines = raw.split(/\r?\n/);
     const entry: CachedIgnoreFile = {
       path: relPath,
@@ -442,7 +482,13 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
       let entries;
       try {
         entries = readdirSync(task.abs, { withFileTypes: true });
-      } catch {
+      } catch (error) {
+        diagnostics.push({
+          kind: "unreadable-directory",
+          path: task.rel || ".",
+          code: errorCode(error),
+          message: `Cannot read directory ${task.rel || "."} (${errorCode(error)}).`,
+        });
         continue;
       }
       opts.observer?.directoryEntriesRead?.(entries.length);
@@ -515,7 +561,13 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
       try {
         opts.observer?.statOperation?.();
         if (!lstatSync(dir.abs).isDirectory()) continue;
-      } catch {
+      } catch (error) {
+        diagnostics.push({
+          kind: "unreadable-directory",
+          path: dir.rel,
+          code: errorCode(error),
+          message: `Cannot inspect directory ${dir.rel} (${errorCode(error)}).`,
+        });
         continue;
       }
       nextLevel.push(dir);
@@ -532,7 +584,13 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
       try {
         opts.observer?.statOperation?.();
         stat = lstatSync(file.abs, { bigint: true });
-      } catch {
+      } catch (error) {
+        diagnostics.push({
+          kind: "unreadable-file",
+          path: file.rel,
+          code: errorCode(error),
+          message: `Cannot inspect file ${file.rel} (${errorCode(error)}).`,
+        });
         continue;
       }
       if (!stat.isFile()) continue;
@@ -565,5 +623,5 @@ export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): Sca
   const ignoreFileCache =
     ignoreFilesCache.find((entry) => entry.path === ".gitignore") ?? null;
   out.sort((a, b) => a.path.localeCompare(b.path));
-  return { files: out, ignoreFileCache, ignoreFilesCache, ignoreFileStats };
+  return { files: out, ignoreFileCache, ignoreFilesCache, ignoreFileStats, diagnostics };
 }

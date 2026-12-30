@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
+import { DEFAULT_MAX_DOCUMENT_BYTES, MAX_CONFIG_BYTES } from "./limits.js";
 import type { BudgetMode, CachedConfigFile, DocgraphConfig } from "./types.js";
 import { CONFIG_VERSION } from "./types.js";
 import {
   resolveRepoPath,
-  safeReadFile,
+  safeReadFileBounded,
   safeStatFile,
   writeGenerated,
   type FsObserver,
@@ -26,6 +27,7 @@ export const DEFAULT_CONFIG: DocgraphConfig = {
   exclude: [],
   indexing: {
     maxAnalysisBytes: 512_000,
+    maxDocumentBytes: DEFAULT_MAX_DOCUMENT_BYTES,
   },
   metrics: {
     enabled: false,
@@ -48,59 +50,57 @@ function positiveInt(value: unknown, fallback: number): number {
     : fallback;
 }
 
+function normalizeConfig(parsed: Partial<DocgraphConfig> | undefined): DocgraphConfig {
+  const value = parsed ?? {};
+  const defaultBudget = positiveInt(
+    value.context?.defaultBudget,
+    DEFAULT_CONFIG.context.defaultBudget,
+  );
+  const maximumBudget = positiveInt(
+    value.context?.maximumBudget,
+    DEFAULT_CONFIG.context.maximumBudget,
+  );
+  const budgetMode: BudgetMode =
+    value.context?.budgetMode === "hard" ? "hard" : "soft";
+  return {
+    version: CONFIG_VERSION,
+    context: {
+      defaultBudget: Math.min(defaultBudget, maximumBudget),
+      maximumBudget,
+      budgetMode,
+    },
+    exclude: Array.isArray(value.exclude)
+      ? value.exclude.filter((p): p is string => typeof p === "string" && p.length > 0)
+      : [],
+    indexing: {
+      maxAnalysisBytes: positiveInt(
+        value.indexing?.maxAnalysisBytes,
+        DEFAULT_CONFIG.indexing.maxAnalysisBytes,
+      ),
+      maxDocumentBytes: positiveInt(
+        value.indexing?.maxDocumentBytes,
+        DEFAULT_CONFIG.indexing.maxDocumentBytes,
+      ),
+    },
+    metrics: {
+      enabled: value.metrics?.enabled === true,
+    },
+  };
+}
+
 function parseConfig(raw: string): DocgraphConfig {
   try {
-    const parsed = JSON.parse(raw) as Partial<DocgraphConfig>;
-    const defaultBudget = positiveInt(
-      parsed.context?.defaultBudget,
-      DEFAULT_CONFIG.context.defaultBudget,
-    );
-    const maximumBudget = positiveInt(
-      parsed.context?.maximumBudget,
-      DEFAULT_CONFIG.context.maximumBudget,
-    );
-    const budgetMode: BudgetMode =
-      parsed.context?.budgetMode === "hard" ? "hard" : "soft";
-    return {
-      version: CONFIG_VERSION,
-      context: {
-        defaultBudget: Math.min(defaultBudget, maximumBudget),
-        maximumBudget,
-        budgetMode,
-      },
-      exclude: Array.isArray(parsed.exclude)
-        ? parsed.exclude.filter((p): p is string => typeof p === "string" && p.length > 0)
-        : [],
-      indexing: {
-        maxAnalysisBytes: positiveInt(
-          parsed.indexing?.maxAnalysisBytes,
-          DEFAULT_CONFIG.indexing.maxAnalysisBytes,
-        ),
-      },
-      metrics: {
-        enabled: parsed.metrics?.enabled === true,
-      },
-    };
+    return normalizeConfig(JSON.parse(raw) as Partial<DocgraphConfig>);
   } catch {
     return cloneDefaultConfig();
   }
 }
 
-function cloneConfig(config: DocgraphConfig): DocgraphConfig {
-  return {
-    version: config.version,
-    context: { ...config.context },
-    exclude: [...config.exclude],
-    indexing: { ...config.indexing },
-    metrics: { ...config.metrics },
-  };
-}
-
 export function loadConfig(root: string, observer?: FsObserver): DocgraphConfig {
   try {
-    const raw = safeReadFile(root, CONFIG_PATH, observer);
-    if (raw === null) return cloneDefaultConfig();
-    return parseConfig(raw);
+    const read = safeReadFileBounded(root, CONFIG_PATH, MAX_CONFIG_BYTES, observer);
+    if (!read.ok) return cloneDefaultConfig();
+    return parseConfig(read.content);
   } catch {
     return cloneDefaultConfig();
   }
@@ -138,7 +138,7 @@ export function loadConfigForIndex(
     sameFileMetadata(cached.metadata, stat.metadata)
   ) {
     return {
-      config: cloneConfig(cached.config),
+      config: normalizeConfig(cached.config),
       cache: cached,
       cacheHit: true,
       cacheMiss: false,
@@ -146,8 +146,8 @@ export function loadConfigForIndex(
       bytesRead: 0,
     };
   }
-  const raw = safeReadFile(root, CONFIG_PATH, observer);
-  if (raw === null) {
+  const read = safeReadFileBounded(root, CONFIG_PATH, MAX_CONFIG_BYTES, observer);
+  if (!read.ok) {
     return {
       config: cloneDefaultConfig(),
       cache: null,
@@ -157,19 +157,19 @@ export function loadConfigForIndex(
       bytesRead: 0,
     };
   }
-  const config = parseConfig(raw);
+  const config = parseConfig(read.content);
   return {
     config,
     cache: {
       path: CONFIG_PATH,
-      hash: sha256(raw),
+      hash: sha256(read.content),
       metadata: stat.metadata,
       config,
     },
     cacheHit: false,
     cacheMiss: true,
     read: true,
-    bytesRead: Buffer.byteLength(raw),
+    bytesRead: read.bytes,
   };
 }
 

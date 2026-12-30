@@ -37,3 +37,6 @@ coverage/
 
 # Docgraph generated search index
 .docgraph/search-index.json
+
+# Docgraph transient write lock
+.docgraph/write.lock

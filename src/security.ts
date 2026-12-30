@@ -18,6 +18,7 @@ import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from "no
 
 import type { BigIntStats } from "node:fs";
 
+import { MAX_METADATA_BYTES } from "./limits.js";
 import type { CachedFileMetadata } from "./types.js";
 
 export type FileIdentityType = "file" | "directory" | "symlink" | "other";
@@ -684,6 +685,23 @@ export interface VerifiedRepoFile {
   identity: FileIdentity;
   /** Size reported by fstat on the opened descriptor. */
   size: bigint;
+  /** Cache metadata captured from the opened descriptor. */
+  metadata: CachedFileMetadata;
+}
+
+function metadataFromBigIntStat(stat: BigIntStats): CachedFileMetadata {
+  const field = (value: unknown, fallback = "0") =>
+    typeof value === "bigint" || typeof value === "number"
+      ? String(value)
+      : fallback;
+  return {
+    size: Number(stat.size),
+    mtimeNs: field((stat as { mtimeNs?: unknown }).mtimeNs),
+    ctimeNs: field((stat as { ctimeNs?: unknown }).ctimeNs),
+    ino: field((stat as { ino?: unknown }).ino),
+    dev: field((stat as { dev?: unknown }).dev),
+    mode: typeof stat.mode === "number" ? stat.mode : 0,
+  };
 }
 
 export type OpenVerifiedRepoFileResult =
@@ -803,6 +821,7 @@ export function openVerifiedRepoFile(
         path: resolved.path,
         identity: openedIdentity,
         size: stat.size,
+        metadata: metadataFromBigIntStat(stat),
       },
     };
   } catch {
@@ -815,39 +834,14 @@ export function safeReadFile(
   root: string,
   relPath: string,
   observer?: FsObserver,
+  maxBytes = MAX_METADATA_BYTES,
 ): string | null {
-  const opened = openVerifiedRepoFile(
-    root,
-    relPath,
-    {
-      requireFile: true,
-      rejectBinary: true,
-    },
-    observer,
-  );
-  if (!opened.ok) return null;
-
-  const fd = opened.file.fd;
-  try {
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for (;;) {
-      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
-      if (bytesRead <= 0) break;
-      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
-      total += bytesRead;
-    }
-    return Buffer.concat(chunks, total).toString("utf-8");
-  } catch {
-    return null;
-  } finally {
-    closeDescriptorQuietly(fd);
-  }
+  const read = safeReadFileBounded(root, relPath, maxBytes, observer);
+  return read.ok ? read.content : null;
 }
 
 export type SafeBoundedReadResult =
-  | { ok: true; content: string; bytes: number }
+  | { ok: true; content: string; bytes: number; metadata: CachedFileMetadata }
   | { ok: false; reason: RepoPathFailureReason | "too-large" };
 
 /**
@@ -900,6 +894,7 @@ export function safeReadFileBounded(
       ok: true,
       content: Buffer.concat(chunks, total).toString("utf-8"),
       bytes: total,
+      metadata: opened.file.metadata,
     };
   } catch {
     return { ok: false, reason: "missing" };
@@ -909,7 +904,7 @@ export function safeReadFileBounded(
 }
 
 export type SafeHashResult =
-  | { ok: true; hash: string; size: number }
+  | { ok: true; hash: string; size: number; metadata: CachedFileMetadata }
   | { ok: false; reason: RepoPathFailureReason };
 
 /**
@@ -953,7 +948,12 @@ export function safeHashFile(
       hash.update(chunk);
       size += bytesRead;
     }
-    return { ok: true, hash: hash.digest("hex"), size };
+    return {
+      ok: true,
+      hash: hash.digest("hex"),
+      size,
+      metadata: opened.file.metadata,
+    };
   } catch {
     return { ok: false, reason: "missing" };
   } finally {

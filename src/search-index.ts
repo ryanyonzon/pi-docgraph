@@ -1,5 +1,9 @@
+import { resolve } from "node:path";
+
 import { INDEX_PATH, SEARCH_INDEX_PATH } from "./config.js";
 import { isIndexable, isSearchablePath } from "./file-policy.js";
+import { MAX_METADATA_BYTES } from "./limits.js";
+import { validateProjectIndex } from "./metadata-validation.js";
 import {
   DEFAULT_EXCLUDED_DIRS,
   ignoreRulesFromCachedFiles,
@@ -12,7 +16,6 @@ import {
   isDocPath,
   isGeneratedPath,
   isSecretPath,
-  safeReadFile,
   safeReadFileBounded,
   safeStatFile,
   validateRepoRelativePath,
@@ -22,12 +25,13 @@ import {
 import { sanitizeSearchContent } from "./secret-sanitizer.js";
 import { tokenizeSourceLine } from "./search-text.js";
 import {
-  INDEX_VERSION,
+  type CachedFileMetadata,
   type DocgraphConfig,
   type IndexedFile,
   type ProjectIndex,
   type SearchIndexingStats,
 } from "./types.js";
+import { INDEX_VERSION } from "./types.js";
 import { sameFileMetadata, sha256 } from "./utils.js";
 
 /** Bump when the persisted search-index schema changes. */
@@ -716,8 +720,11 @@ export function validateSearchIndex(
 
 export interface ReadSearchIndexOptions {
   config?: Pick<DocgraphConfig, "exclude" | "indexing">;
+  configHash?: string;
   /** Validated structural index used for cross-reference checks. */
   projectIndex?: ProjectIndex | null;
+  /** Content fingerprint of the main index for validated-read caching. */
+  projectIndexKey?: string;
   /** Compare search-only entries against current metadata (default true). */
   checkSearchOnlyFreshness?: boolean;
   /** Compare skipped entries against current metadata (default true). */
@@ -743,16 +750,48 @@ function readProjectIndexForValidation(
   observer?: FsObserver,
 ): ProjectIndex | null {
   try {
-    const raw = safeReadFile(root, INDEX_PATH, observer);
-    if (raw === null) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!isPlainObject(parsed)) return null;
-    if (parsed.version !== INDEX_VERSION) return null;
-    if (typeof parsed.configHash !== "string" || !isPlainObject(parsed.files)) return null;
-    return parsed as unknown as ProjectIndex;
+    const read = safeReadFileBounded(root, INDEX_PATH, MAX_METADATA_BYTES, observer);
+    if (!read.ok) return null;
+    const parsed = JSON.parse(read.content) as unknown;
+    const validated = validateProjectIndex(parsed);
+    return validated.ok ? validated.index : null;
   } catch {
     return null;
   }
+}
+
+interface ValidatedSearchIndexCacheEntry {
+  searchMetadata: CachedFileMetadata;
+  configKey: string;
+  projectConfigHash: string;
+  projectIndexKey: string;
+  config?: Pick<DocgraphConfig, "exclude" | "indexing">;
+  index: SearchIndex;
+}
+
+const validatedSearchIndexCache = new Map<string, ValidatedSearchIndexCacheEntry>();
+
+/** Clear the in-memory validated search-index cache (used by tests). */
+export function clearSearchIndexReadCache(): void {
+  validatedSearchIndexCache.clear();
+}
+
+function cachedSearchFreshnessValid(
+  index: SearchIndex,
+  root: string,
+  config: Pick<DocgraphConfig, "exclude" | "indexing"> | undefined,
+  observer?: FsObserver,
+): boolean {
+  for (const [path, entry] of Object.entries(index.files)) {
+    if (isIndexable(path)) continue;
+    const stat = safeStatFile(root, path, observer);
+    if (!stat.ok || !sameFileMetadata(entry, stat.metadata)) return false;
+  }
+  for (const [path, entry] of Object.entries(index.skipped)) {
+    const freshness = checkSkippedEntryFreshness(root, path, entry, config, observer);
+    if (freshness.status !== "current") return false;
+  }
+  return true;
 }
 
 /** Read the search index while reporting why an invalid index was rejected. */
@@ -760,7 +799,37 @@ export function readSearchIndexResult(
   root: string,
   options: ReadSearchIndexOptions = {},
 ): SearchIndexReadResult {
+  const cacheRoot = resolve(root);
   try {
+    const configKey =
+      options.configHash ??
+      (options.config ? searchConfigHash(options.config) : "");
+    const cacheable =
+      options.checkSearchOnlyFreshness !== false &&
+      options.checkSkippedFreshness !== false &&
+      typeof options.projectIndexKey === "string" &&
+      options.projectIndexKey.length > 0 &&
+      options.projectIndex !== undefined &&
+      options.projectIndex !== null &&
+      options.config !== undefined;
+    if (cacheable) {
+      const cached = validatedSearchIndexCache.get(cacheRoot);
+      if (cached) {
+        const stat = safeStatFile(root, SEARCH_INDEX_PATH, options.observer);
+        const matches =
+          stat.ok &&
+          sameFileMetadata(cached.searchMetadata, stat.metadata) &&
+          cached.configKey === configKey &&
+          cached.projectIndexKey === options.projectIndexKey &&
+          cached.projectConfigHash === (options.projectIndex?.configHash ?? "") &&
+          cachedSearchFreshnessValid(cached.index, root, cached.config, options.observer);
+        if (matches) {
+          return { index: cached.index, failure: null };
+        }
+        validatedSearchIndexCache.delete(cacheRoot);
+      }
+    }
+
     const read = safeReadFileBounded(
       root,
       SEARCH_INDEX_PATH,
@@ -809,14 +878,32 @@ export function readSearchIndexResult(
       checkSkippedFreshness: options.checkSkippedFreshness,
     });
     if (!validated.ok) {
+      validatedSearchIndexCache.delete(cacheRoot);
       return {
         index: null,
         failure: validated.failure,
         ...(validated.issues ? { issues: validated.issues } : {}),
       };
     }
+    if (
+      cacheable &&
+      options.projectIndexKey &&
+      options.config &&
+      options.projectIndex &&
+      read.metadata
+    ) {
+      validatedSearchIndexCache.set(cacheRoot, {
+        searchMetadata: read.metadata,
+        configKey,
+        projectConfigHash: options.projectIndex.configHash ?? "",
+        projectIndexKey: options.projectIndexKey,
+        config: options.config,
+        index: validated.index,
+      });
+    }
     return { index: validated.index, failure: null };
   } catch {
+    validatedSearchIndexCache.delete(cacheRoot);
     return { index: null, failure: "missing" };
   }
 }

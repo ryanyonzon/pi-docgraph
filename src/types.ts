@@ -44,7 +44,17 @@ export type StructuralIssueKind =
   | "missing-file"
   | "missing-symbol"
   | "broken-link"
-  | "unfingerprintable-source";
+  | "unfingerprintable-source"
+  | "unreadable-document"
+  | "oversized-document";
+
+/** Non-fatal diagnostic collected during discovery, indexing, or analysis. */
+export interface Diagnostic {
+  kind: string;
+  path?: string;
+  message: string;
+  code?: string;
+}
 
 export interface StructuralIssue {
   kind: StructuralIssueKind;
@@ -74,6 +84,10 @@ export interface DocumentRecord {
   sources: string[];
   /** SHA-256 fingerprints of resolved source files at analysis time. */
   sourceFingerprints: Record<string, string>;
+  /** Filesystem metadata snapshots used for metadata-only staleness checks. */
+  sourceMetadata?: Record<string, CachedFileMetadata>;
+  /** Filesystem metadata snapshot of the document itself. */
+  documentMetadata?: CachedFileMetadata;
   verification: DocumentVerification;
   structural: {
     valid: boolean;
@@ -88,6 +102,8 @@ export interface Manifest {
   /** Canonical Git commit ID (SHA-1 or SHA-256) at the last sync/index. */
   revision: string | null;
   documents: Record<string, DocumentRecord>;
+  /** Discovery/analysis diagnostics collected while building this manifest. */
+  diagnostics?: Diagnostic[];
 }
 
 // ── Configuration ─────────────────────────────────────────────────────
@@ -121,6 +137,8 @@ export interface DocgraphConfig {
   indexing: {
     /** Files larger than this are fingerprinted without AST analysis. */
     maxAnalysisBytes: number;
+    /** Documentation files larger than this are rejected as oversized. */
+    maxDocumentBytes: number;
   };
   metrics: {
     /** Opt-in local usage metrics. Disabled by default; no metrics writes when false. */
@@ -285,6 +303,17 @@ export interface SearchIndexingStats {
   durationMs: number;
 }
 
+export interface DocumentAnalysisStats {
+  documents: number;
+  documentReads: number;
+  documentBytesRead: number;
+  sourceFingerprints: number;
+  sourceFingerprintCacheHits: number;
+  directoryScans: number;
+  unreadableDocuments: number;
+  oversizedDocuments: number;
+}
+
 export interface IndexingStats {
   /** Files discovered by the recursive repository scan (before indexability filters). */
   discoveredFiles: number;
@@ -333,10 +362,14 @@ export interface IndexingStats {
   durationMs: number;
   /** Deterministic lexical source-content search indexing metrics. */
   search: SearchIndexingStats;
+  /** Manifest/document analysis work performed for this refresh. */
+  documentAnalysis?: DocumentAnalysisStats;
 }
 
 export interface ProjectIndex {
   version: number;
+  /** Non-fatal scan/read diagnostics collected while building the index. */
+  diagnostics?: Diagnostic[];
   generatedAt: string;
   /** Canonical full Git HEAD commit ID (40-char SHA-1 or 64-char SHA-256). */
   gitRevision: string | null;

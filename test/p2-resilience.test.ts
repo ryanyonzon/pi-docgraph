@@ -1,0 +1,474 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs, {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+
+import { buildContext } from "../src/context.ts";
+import { loadManifest, loadManifestDetailed } from "../src/documents.ts";
+import { buildIndex, buildIndexWithSearch, readIndex, readIndexDetailed } from "../src/indexer.ts";
+import { initService } from "../src/init.ts";
+import { acquireRepoLock, withRepoLock } from "../src/lock.ts";
+import { MAX_METADATA_BYTES } from "../src/limits.ts";
+import { readDocument } from "../src/read.ts";
+import { clearSearchIndexReadCache } from "../src/search-index.ts";
+import { reviewService, statusService, syncService } from "../src/sync.ts";
+import { formatStatusReport } from "../src/health.ts";
+import { sha256 } from "../src/utils.ts";
+import {
+  cleanupTemp,
+  makeTempRepo,
+  writeAuthFixture,
+  writeFiles,
+  writeSearchFixture,
+} from "./helpers.ts";
+
+const docHeader = (sources: string) => `# Doc
+
+> **Purpose:** p
+>
+> **Audience:** Both
+>
+> **Source of Truth:** Codebase (implementation is authoritative)
+>
+> **Last Updated:** 2026-01-01
+>
+> **Depends On:** None
+>
+> **Referenced By:** None
+>
+> **Sources:** ${sources}
+
+body
+`;
+
+test("oversized documents are rejected with bounds, diagnostics, and preserved metadata", () => {
+  const cwd = makeTempRepo();
+  try {
+    const smallDoc = `# Small\n\n${docHeader("src/a.ts").split("\n").slice(2).join("\n")}`;
+    writeFiles(cwd, {
+      ".docgraph/config.json": JSON.stringify({
+        version: 1,
+        context: { defaultBudget: 1200, maximumBudget: 4000 },
+        exclude: [],
+        indexing: { maxAnalysisBytes: 512_000, maxDocumentBytes: 2000 },
+      }),
+      "package.json": JSON.stringify({ name: "bounded-doc-fixture" }),
+      "src/a.ts": "export const a = 1;\n",
+      "docs/SMALL.md": smallDoc,
+      "docs/BIG.md": `# Big\n\n${"x".repeat(3000)}\n`,
+    });
+    const init = initService(cwd);
+    const manifest = loadManifest(cwd)!;
+    const big = manifest.documents["docs/BIG.md"]!;
+    assert.equal(big.verification.state, "invalid");
+    assert.ok(big.structural.issues.some((i) => i.kind === "oversized-document"));
+    assert.equal(init.index.stats.documentAnalysis?.oversizedDocuments, 1);
+
+    const read = readDocument(cwd, { path: "docs/BIG.md", mode: "summary" });
+    assert.equal(read.error, "too_large");
+    assert.match(read.text, /exceeds maximum supported size/i);
+
+    const status = statusService(cwd);
+    assert.ok(status.report.diagnostics.some((d) => d.kind === "oversized-document"));
+    assert.match(formatStatusReport(status.report), /Diagnostics:/);
+
+    // Preserve review attestation when a reviewed document becomes oversized.
+    reviewService(cwd, ["docs/SMALL.md"]);
+    const reviewed = loadManifest(cwd)!.documents["docs/SMALL.md"]!;
+    assert.equal(reviewed.verification.state, "verified");
+    const reviewedAt = reviewed.verification.reviewedAt;
+    assert.ok(reviewedAt);
+    writeFiles(cwd, { "docs/SMALL.md": `# Small\n\n${"y".repeat(3000)}\n` });
+    const afterGrow = syncService(cwd);
+    const preserved = afterGrow.manifest.documents["docs/SMALL.md"]!;
+    assert.ok(preserved);
+    assert.equal(preserved.verification.reviewedAt, reviewedAt);
+    assert.equal(preserved.verification.state, "invalid");
+    assert.ok(preserved.structural.issues.some((i) => i.kind === "oversized-document"));
+    assert.ok(afterGrow.report.diagnostics.some((d) => d.path === "docs/SMALL.md"));
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("source files grown after scan stream fingerprints instead of unbounded reads", () => {
+  const cwd = makeTempRepo();
+  const originalOpenSync = fs.openSync;
+  try {
+    writeFiles(cwd, {
+      ".docgraph/config.json": JSON.stringify({
+        version: 1,
+        context: { defaultBudget: 1200, maximumBudget: 4000 },
+        exclude: [],
+        indexing: { maxAnalysisBytes: 100, maxDocumentBytes: 4000 },
+      }),
+      "package.json": JSON.stringify({ name: "growth-fixture" }),
+      "src/grow.ts": "export const small = 1;\n",
+    });
+    const target = join(cwd, "src", "grow.ts");
+    const grown = `export const grown = 1;\n${"// padding line\n".repeat(40)}`;
+    let replaced = false;
+    fs.openSync = ((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+      if (!replaced && String(path).endsWith(join("src", "grow.ts"))) {
+        replaced = true;
+        writeFileSync(target, grown);
+      }
+      return (originalOpenSync as (...a: unknown[]) => number)(path, ...args);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    let built;
+    try {
+      built = buildIndexWithSearch(cwd, { write: false });
+    } finally {
+      fs.openSync = originalOpenSync;
+      syncBuiltinESMExports();
+    }
+    assert.equal(replaced, true);
+    const entry = built.index.files["src/grow.ts"]!;
+    assert.ok(entry);
+    assert.equal(entry.hash, sha256(grown));
+    assert.equal(entry.symbols.length, 0);
+    assert.ok(built.index.stats.fingerprintReads >= 1);
+    assert.equal(built.searchIndex.skipped["src/grow.ts"]?.reason, "size");
+  } finally {
+    fs.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    cleanupTemp(cwd);
+  }
+});
+
+test("malformed and oversized persisted metadata fail safely with recovery diagnostics", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "malformed-fixture" }),
+      "src/a.ts": "export const a = 1;\n",
+    });
+    initService(cwd);
+
+    // Version-matching but structurally invalid index.
+    writeFileSync(
+      join(cwd, ".docgraph", "index.json"),
+      JSON.stringify({ version: 5, metadataCache: {} }),
+    );
+    const indexRead = readIndexDetailed(cwd);
+    assert.equal(indexRead.index, null);
+    assert.equal(indexRead.failure, "invalid-schema");
+    assert.throws(
+      () => buildContext(cwd, { query: "a" }),
+      /Docgraph index is invalid-schema/,
+    );
+
+    // sync repairs the invalid index and reports a diagnostic.
+    const repaired = syncService(cwd);
+    assert.ok(readIndex(cwd));
+    assert.ok(
+      repaired.report.diagnostics.some(
+        (d) => d.kind === "index-invalid-schema" && d.path === ".docgraph/index.json",
+      ),
+    );
+
+    // Malformed manifest shape is rejected and rebuilt.
+    writeFileSync(
+      join(cwd, ".docgraph", "manifest.json"),
+      JSON.stringify({ version: 2, generatedAt: new Date().toISOString(), revision: null, documents: [] }),
+    );
+    assert.equal(loadManifestDetailed(cwd).failure, "invalid-schema");
+    assert.equal(loadManifest(cwd), null);
+    assert.throws(
+      () => buildContext(cwd, { query: "a" }),
+      /Docgraph manifest is invalid-schema/,
+    );
+    const repairedManifest = syncService(cwd);
+    assert.ok(loadManifest(cwd));
+    assert.ok(
+      repairedManifest.report.diagnostics.some((d) => d.kind === "manifest-invalid-schema"),
+    );
+
+    // Oversized index is rejected before content is read.
+    const indexPath = join(cwd, ".docgraph", "index.json");
+    const originalReadSync = fs.readSync;
+    let readCalls = 0;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      readCalls++;
+      return originalReadSync(...args);
+    }) as typeof fs.readSync;
+    syncBuiltinESMExports();
+    try {
+      const sparse = fs.openSync(indexPath, "w");
+      fs.ftruncateSync(sparse, MAX_METADATA_BYTES + 1);
+      fs.closeSync(sparse);
+      const oversized = readIndexDetailed(cwd);
+      assert.equal(oversized.index, null);
+      assert.equal(oversized.failure, "too-large");
+      assert.equal(readCalls, 0);
+    } finally {
+      fs.readSync = originalReadSync;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("context downgrades persisted verified docs when sources or docs changed without sync", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    reviewService(cwd, ["docs/OVERVIEW.md"]);
+    writeFiles(cwd, {
+      "src/auth/auth.service.ts": "export class AuthService { changed = true; }\n",
+    });
+    const result = buildContext(cwd, { query: "authentication", budget: 1500 });
+    assert.match(result.text, /docs\/OVERVIEW\.md#authentication \[needs-review\]/);
+    assert.match(result.text, /auth\.service\.ts changed/);
+    assert.equal(readDocument(cwd, { path: "docs/OVERVIEW.md", mode: "summary" }).state, "needs-review");
+
+    // Re-sync/review, then edit the document itself without syncing.
+    syncService(cwd);
+    reviewService(cwd, ["docs/OVERVIEW.md"]);
+    const raw = readFileSync(join(cwd, "docs/OVERVIEW.md"), "utf-8");
+    writeFileSync(join(cwd, "docs/OVERVIEW.md"), `${raw}\nextra line\n`);
+    const docChanged = buildContext(cwd, { query: "authentication", budget: 1500 });
+    assert.match(docChanged.text, /docs\/OVERVIEW\.md#authentication \[needs-review\]/);
+    assert.match(docChanged.text, /document changed since last sync/);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("manifest analysis caches fingerprint/scan work and reports document statistics", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "stats-fixture" }),
+      "src/a.ts": "export const a = 1;\n",
+      "src/b.ts": "export const b = 2;\n",
+      "docs/A.md": docHeader("src/"),
+      "docs/B.md": docHeader("src/"),
+    });
+    const result = initService(cwd);
+    const stats = result.index.stats.documentAnalysis!;
+    assert.ok(stats);
+    const manifest = loadManifest(cwd)!;
+    const docsCount = Object.keys(manifest.documents).length;
+    assert.equal(stats.documents, docsCount);
+    assert.equal(stats.documentReads, docsCount);
+    assert.ok(stats.documentBytesRead > 0);
+    assert.equal(stats.directoryScans, 1);
+    const uniqueSources = new Set<string>();
+    let summed = 0;
+    for (const doc of Object.values(manifest.documents)) {
+      for (const source of Object.keys(doc.sourceFingerprints)) {
+        uniqueSources.add(source);
+        summed++;
+      }
+    }
+    assert.equal(stats.sourceFingerprints, uniqueSources.size);
+    assert.ok(summed > uniqueSources.size);
+    assert.ok(stats.sourceFingerprintCacheHits > 0);
+    const report = statusService(cwd).report;
+    assert.ok(report.index.documentAnalysis);
+    assert.ok(report.index.documentAnalysis.documentReads >= docsCount);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("validated search-index cache avoids repeated parses but rechecks freshness", () => {
+  const cwd = makeTempRepo();
+  const originalOpenSync = fs.openSync;
+  try {
+    writeSearchFixture(cwd);
+    initService(cwd);
+    clearSearchIndexReadCache();
+    let searchIndexOpens = 0;
+    fs.openSync = ((path: Parameters<typeof fs.openSync>[0], ...args: unknown[]) => {
+      if (String(path).endsWith(join(".docgraph", "search-index.json"))) {
+        searchIndexOpens++;
+      }
+      return (originalOpenSync as (...a: unknown[]) => number)(path, ...args);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    try {
+      const first = buildContext(cwd, {
+        query: "How does the application retry a failed payment?",
+        budget: 1200,
+      });
+      assert.equal(first.search.executed, true);
+      assert.equal(first.search.empty, false);
+      const opensAfterFirst = searchIndexOpens;
+      assert.ok(opensAfterFirst >= 1);
+
+      const second = buildContext(cwd, {
+        query: "How does the application retry a failed payment?",
+        budget: 1200,
+      });
+      assert.equal(second.search.empty, false);
+      assert.equal(searchIndexOpens, opensAfterFirst, "cache hit should not reopen search index");
+    } finally {
+      fs.openSync = originalOpenSync;
+      syncBuiltinESMExports();
+    }
+
+    // Changing a search-only file invalidates the cached validation.
+    writeFiles(cwd, {
+      "db/migrations/001_sessions.sql": "-- changed session expiration cleanup sweep\nSELECT 1;\n",
+    });
+    const stale = buildContext(cwd, {
+      query: "session expiration cleanup",
+      budget: 1200,
+    });
+    assert.equal(stale.search.empty, true);
+    assert.match(stale.text, /docgraph_sync/);
+    syncService(cwd);
+    const recovered = buildContext(cwd, {
+      query: "session expiration cleanup",
+      budget: 1200,
+    });
+    assert.equal(recovered.search.empty, false);
+  } finally {
+    clearSearchIndexReadCache();
+    fs.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    cleanupTemp(cwd);
+  }
+});
+
+test("unreadable directories and documents are reported and preserve tracked records", (t) => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    t.skip("permission checks are unreliable when running as root");
+    return;
+  }
+  const cwd = makeTempRepo();
+  const lockedDir = join(cwd, "docs", "private");
+  const lockedDoc = join(cwd, "docs", "TOP.md");
+  try {
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "permissions-fixture" }),
+      "src/a.ts": "export const a = 1;\n",
+      "docs/TOP.md": docHeader("src/a.ts"),
+      "docs/private/LOCKED.md": docHeader("src/a.ts"),
+    });
+    initService(cwd);
+    reviewService(cwd, ["docs/TOP.md", "docs/private/LOCKED.md"]);
+    assert.equal(
+      loadManifest(cwd)!.documents["docs/private/LOCKED.md"]!.verification.state,
+      "verified",
+    );
+
+    chmodSync(lockedDir, 0o000);
+    const lockedSnapshot = syncService(cwd);
+    const lockedRecord = lockedSnapshot.manifest.documents["docs/private/LOCKED.md"]!;
+    assert.ok(lockedRecord, "unreadable directory docs must be preserved");
+    assert.equal(lockedRecord.verification.state, "invalid");
+    assert.ok(lockedRecord.verification.reviewedAt);
+    assert.ok(lockedRecord.structural.issues.some((i) => i.kind === "unreadable-document"));
+    assert.ok(
+      lockedSnapshot.report.diagnostics.some(
+        (d) => d.kind === "unreadable-directory" && d.path === "docs/private",
+      ),
+    );
+    chmodSync(lockedDir, 0o755);
+
+    chmodSync(lockedDoc, 0o000);
+    const lockedFileSnapshot = syncService(cwd);
+    const lockedDocRecord = lockedFileSnapshot.manifest.documents["docs/TOP.md"]!;
+    assert.ok(lockedDocRecord);
+    assert.equal(lockedDocRecord.verification.state, "invalid");
+    assert.ok(lockedDocRecord.structural.issues.some((i) => i.kind === "unreadable-document"));
+    assert.ok(lockedFileSnapshot.report.diagnostics.some((d) => d.path === "docs/TOP.md"));
+    chmodSync(lockedDoc, 0o644);
+
+    const restored = syncService(cwd);
+    assert.equal(
+      restored.manifest.documents["docs/TOP.md"]!.verification.state,
+      "verified",
+      "restoring permissions should preserve the existing review attestation",
+    );
+  } finally {
+    try {
+      chmodSync(lockedDir, 0o755);
+    } catch {
+      /* ignore */
+    }
+    try {
+      chmodSync(lockedDoc, 0o644);
+    } catch {
+      /* ignore */
+    }
+    cleanupTemp(cwd);
+  }
+});
+
+test("cached legacy config without maxDocumentBytes is normalized on upgrade", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    const indexPath = join(cwd, ".docgraph", "index.json");
+    const raw = JSON.parse(readFileSync(indexPath, "utf-8")) as {
+      metadataCache: { configFile: { config: { indexing: Record<string, unknown> } } };
+    };
+    delete raw.metadataCache.configFile.config.indexing.maxDocumentBytes;
+    writeFileSync(indexPath, JSON.stringify(raw));
+    const snapshot = syncService(cwd);
+    assert.ok(snapshot.manifest.documents["docs/OVERVIEW.md"]);
+    const read = readDocument(cwd, { path: "docs/OVERVIEW.md", mode: "summary" });
+    assert.equal(read.error, undefined);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("repository lock rejects concurrent mutations, cleans stale locks, and releases on errors", () => {
+  const cwd = makeTempRepo();
+  try {
+    writeAuthFixture(cwd);
+    initService(cwd);
+    const release = acquireRepoLock(cwd);
+    try {
+      assert.throws(() => syncService(cwd), /locked by another operation/i);
+      assert.throws(() => initService(cwd), /locked by another operation/i);
+      assert.throws(() => reviewService(cwd, ["docs/OVERVIEW.md"]), /locked by another operation/i);
+      assert.throws(() => buildIndex(cwd, { write: true }), /locked by another operation/i);
+      assert.equal(
+        loadManifest(cwd)!.documents["docs/OVERVIEW.md"]!.verification.state,
+        "unverified",
+      );
+    } finally {
+      release();
+    }
+    assert.equal(existsSync(join(cwd, ".docgraph", "write.lock")), false);
+    assert.doesNotThrow(() => syncService(cwd));
+
+    // Dead-PID stale lock is cleaned up automatically.
+    writeFileSync(
+      join(cwd, ".docgraph", "write.lock"),
+      JSON.stringify({ pid: 2147483647, token: "stale", createdAt: new Date().toISOString() }),
+    );
+    const releaseStale = acquireRepoLock(cwd);
+    releaseStale();
+    assert.equal(existsSync(join(cwd, ".docgraph", "write.lock")), false);
+
+    // Lock is released when the guarded operation throws.
+    assert.throws(
+      () =>
+        withRepoLock(cwd, () => {
+          throw new Error("boom");
+        }),
+      /boom/,
+    );
+    const releaseAfterError = acquireRepoLock(cwd);
+    releaseAfterError();
+  } finally {
+    cleanupTemp(cwd);
+  }
+});

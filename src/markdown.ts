@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { posix } from "node:path";
 
+import { DEFAULT_MAX_DOCUMENT_BYTES } from "./limits.js";
 import type { DocMetadata, Heading, StructuralIssue } from "./types.js";
-import { resolveRepoPath, safeReadFile } from "./security.js";
+import { resolveRepoPath, safeReadFileBounded } from "./security.js";
 
 export function docLabel(path: string): string {
   const withoutSlash = path.replace(/\/+$/, "");
@@ -275,6 +276,7 @@ export function validateLinks(
   raw: string,
   sourcePath: string,
   root: string,
+  maxDocumentBytes = DEFAULT_MAX_DOCUMENT_BYTES,
 ): { valid: boolean; broken: string[]; issues: StructuralIssue[] } {
   const issues: StructuralIssue[] = [];
   for (const link of parseMarkdownLinks(raw, sourcePath)) {
@@ -300,9 +302,13 @@ export function validateLinks(
         continue;
       }
       if (link.anchor && /\.(md|mdx)$/i.test(link.target)) {
-        const targetRaw = safeReadFile(root, link.target);
-        if (targetRaw !== null) {
-          const headings = parseHeadings(targetRaw);
+        const targetRead = safeReadFileBounded(
+          root,
+          link.target,
+          maxDocumentBytes,
+        );
+        if (targetRead.ok) {
+          const headings = parseHeadings(targetRead.content);
           const anchor = link.anchor.toLowerCase();
           const found = headings.some(
             (h) => h.slug.toLowerCase() === anchor || slugifyHeading(h.text) === anchor,

@@ -1,6 +1,13 @@
 import { isSecretPath } from "./security.js";
 import { getGitChangedFiles, getGitDiffSince, type ChangedFile, type ChangeStatus } from "./git.js";
-import type { DocumentRecord, Manifest, ProjectIndex, SearchIndexingStats } from "./types.js";
+import type {
+  Diagnostic,
+  DocumentAnalysisStats,
+  DocumentRecord,
+  Manifest,
+  ProjectIndex,
+  SearchIndexingStats,
+} from "./types.js";
 
 export interface DocumentAttention {
   path: string;
@@ -58,8 +65,24 @@ export interface StatusReport {
     skippedAnalysisFiles: number;
     durationMs: number;
     search: SearchIndexingStats;
+    documentAnalysis?: DocumentAnalysisStats;
   };
+  diagnostics: Diagnostic[];
   needsAttention: DocumentAttention[];
+}
+
+function mergeDiagnostics(...lists: Array<Diagnostic[] | undefined>): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    for (const diagnostic of list ?? []) {
+      const key = `${diagnostic.kind}|${diagnostic.path ?? ""}|${diagnostic.message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...diagnostic });
+    }
+  }
+  return out;
 }
 
 function isSourceLike(path: string): boolean {
@@ -193,7 +216,7 @@ export function buildStatusReport(
   manifest: Manifest,
   index: ProjectIndex,
   changedFiles: ChangedFile[],
-  opts: { initialized?: boolean } = {},
+  opts: { initialized?: boolean; diagnostics?: Diagnostic[] } = {},
 ): StatusReport {
   const docs = Object.values(manifest.documents);
   const count = (state: DocumentRecord["verification"]["state"]) =>
@@ -269,7 +292,11 @@ export function buildStatusReport(
       skippedAnalysisFiles: index.stats.skippedAnalysisFiles,
       durationMs: index.stats.durationMs,
       search: { ...index.stats.search },
+      ...(index.stats.documentAnalysis
+        ? { documentAnalysis: { ...index.stats.documentAnalysis } }
+        : {}),
     },
+    diagnostics: mergeDiagnostics(opts.diagnostics, index.diagnostics, manifest.diagnostics),
     needsAttention,
   };
 }
@@ -289,6 +316,15 @@ export function formatStatusReport(report: StatusReport): string {
   lines.push(`Missing: ${report.sourceRefs.missing}`);
   lines.push("");
   lines.push(`Broken links: ${report.brokenLinks}`);
+  lines.push(`Diagnostics: ${report.diagnostics.length}`);
+  if (report.diagnostics.length > 0) {
+    for (const diagnostic of report.diagnostics.slice(0, 10)) {
+      lines.push(`  - [${diagnostic.kind}] ${diagnostic.path ?? "(repo)"}: ${diagnostic.message}`);
+    }
+    if (report.diagnostics.length > 10) {
+      lines.push(`  ... ${report.diagnostics.length - 10} more diagnostic(s)`);
+    }
+  }
   lines.push(`Changed source files: ${report.changedFiles.length}`);
   lines.push(
     report.initialized
@@ -361,6 +397,15 @@ export function formatSyncReport(
     lines.push(
       `Search index: ${report.index.search.totalFiles} files, ${report.index.search.totalTerms} terms, ${report.index.search.filesSkipped} skipped`,
     );
+  }
+  if (report.diagnostics.length > 0) {
+    lines.push("", `Diagnostics (${report.diagnostics.length}):`);
+    for (const diagnostic of report.diagnostics.slice(0, 10)) {
+      lines.push(`  - [${diagnostic.kind}] ${diagnostic.path ?? "(repo)"}: ${diagnostic.message}`);
+    }
+    if (report.diagnostics.length > 10) {
+      lines.push(`  ... ${report.diagnostics.length - 10} more diagnostic(s)`);
+    }
   }
 
   if (report.needsAttention.length > 0) {

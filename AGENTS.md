@@ -41,10 +41,10 @@
 ## Conventions
 
 - **ESM + strict TypeScript** (NodeNext): production imports use `.js` extensions; tests import `.ts` extensions.
-- One responsibility per file: tools in `src/tools/`, commands in `src/commands/`, events in `src/events/`, shared logic in focused root modules (`security.ts`, `scan.ts`, `indexer.ts`, `file-policy.ts`, `search-text.ts`, `secret-sanitizer.ts`, `search-index.ts`, `search-query.ts`, `documents.ts`, `markdown.ts`, `sync.ts`, `health.ts`, `context.ts`, `read.ts`, `config.ts`, `metrics.ts`, `scaffold.ts`, `init.ts`, `cli.ts`). Registration functions are named `registerDocgraph*`.
+- One responsibility per file: tools in `src/tools/`, commands in `src/commands/`, events in `src/events/`, shared logic in focused root modules (`security.ts`, `limits.ts`, `metadata-validation.ts`, `lock.ts`, `scan.ts`, `indexer.ts`, `file-policy.ts`, `search-text.ts`, `secret-sanitizer.ts`, `search-index.ts`, `search-query.ts`, `documents.ts`, `markdown.ts`, `sync.ts`, `health.ts`, `context.ts`, `read.ts`, `config.ts`, `metrics.ts`, `scaffold.ts`, `init.ts`, `cli.ts`). Registration functions are named `registerDocgraph*`.
 - Language adapters live under `src/languages/`; TypeScript/JavaScript get AST analysis, unsupported languages file-level only.
 - Tests use `node:test` + `node:assert/strict` with helpers from `test/helpers.ts`.
-- **Testing is mandatory; TDD is selective.** Validate every meaningful change in proportion to risk. Prefer behavior-focused tests and the smallest meaningful validation strategy. Search changes must preserve incremental posting correctness, ranking determinism, exact line references, inline secret sanitization before tokenization, search-index integrity validation, zero-source-read normal retrieval, and P1 security/exclusion boundaries.
+- **Testing is mandatory; TDD is selective.** Validate every meaningful change in proportion to risk. Prefer behavior-focused tests and the smallest meaningful validation strategy. Search changes must preserve incremental posting correctness, ranking determinism, exact line references, inline secret sanitization before tokenization, search-index integrity validation/caching freshness, zero-source-read normal retrieval, and P1 security/exclusion boundaries. Keep all production reads size-bounded, preserve diagnostics/attestations on unreadable inputs, and hold `.docgraph/write.lock` for mutating operations.
 - Conventional commits (`fix:`, `feat:`, `test:`, `docs:`, ...).
 - Codebase is authoritative; update docs when they disagree.
 
