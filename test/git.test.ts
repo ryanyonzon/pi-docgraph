@@ -8,6 +8,7 @@ import {
   getGitDiffSince,
   getGitObjectFormat,
   getGitRevision,
+  isCanonicalGitBaseline,
   isValidGitRevision,
   resolveGitRevision,
   type GitObjectFormat,
@@ -94,6 +95,10 @@ test("SHA-1 revision validation and resolution support abbreviations", () => {
     assert.equal(resolveGitRevision(sha1, fullSha1), fullSha1);
     assert.equal(resolveGitRevision(sha1, fullSha1.slice(0, 7)), fullSha1);
     assert.equal(resolveGitRevision(sha1, fullSha1.toUpperCase()), fullSha1);
+    assert.equal(isCanonicalGitBaseline(sha1, fullSha1), true);
+    assert.equal(isCanonicalGitBaseline(sha1, fullSha1.toUpperCase()), true);
+    assert.equal(isCanonicalGitBaseline(sha1, fullSha1.slice(0, 7)), false);
+    assert.equal(isCanonicalGitBaseline(sha1, fullSha1.slice(0, 39)), false);
     assert.equal(resolveGitRevision(sha1, fullSha1.slice(0, 6)), null);
     assert.equal(resolveGitRevision(sha1, "a".repeat(41)), null);
     assert.equal(isValidGitRevision(fullSha1, "sha1"), true);
@@ -124,6 +129,11 @@ test("SHA-256 revision validation and resolution support abbreviations", (t) => 
     assert.equal(resolveGitRevision(sha256, fullSha256), fullSha256);
     assert.equal(resolveGitRevision(sha256, fullSha256.slice(0, 7)), fullSha256);
     assert.equal(resolveGitRevision(sha256, fullSha256.slice(0, 40)), fullSha256);
+    assert.equal(isCanonicalGitBaseline(sha256, fullSha256), true);
+    assert.equal(isCanonicalGitBaseline(sha256, fullSha256.toUpperCase()), true);
+    assert.equal(isCanonicalGitBaseline(sha256, fullSha256.slice(0, 7)), false);
+    assert.equal(isCanonicalGitBaseline(sha256, fullSha256.slice(0, 40)), false);
+    assert.equal(isCanonicalGitBaseline(sha256, "a".repeat(40)), false);
     assert.equal(resolveGitRevision(sha256, fullSha256.slice(0, 6)), null);
     assert.equal(resolveGitRevision(sha256, "a".repeat(65)), null);
     assert.equal(isValidGitRevision(fullSha256, "sha256"), true);
@@ -185,11 +195,29 @@ test("malformed persisted Git revision metadata triggers conservative fallback",
     assert.equal(initGit(cwd), true);
     commitAll(cwd, "initial");
     const first = buildIndex(cwd, { write: true });
+    const head = first.gitRevision!;
+    assert.equal(head.length, 40);
     const blob = git(cwd, ["rev-parse", "HEAD:src/app.ts"]).trim();
+    const unused = findUnusedPrefix(cwd, 7);
 
-    for (const malformed of ["", "not-hex", "a".repeat(41), blob, 1234567]) {
+    const malformed: unknown[] = [
+      "",
+      "not-hex",
+      "abc",
+      head.slice(0, 6),
+      head.slice(0, 7),
+      head.slice(0, 39),
+      "a".repeat(41),
+      "a".repeat(64),
+      "0".repeat(40),
+      unused,
+      blob,
+      1234567,
+    ];
+    for (const invalid of malformed) {
+      assert.equal(getGitChangeSet(cwd, invalid as string).reliable, false);
       const index = readIndex(cwd)!;
-      index.gitRevision = malformed as unknown as string;
+      index.gitRevision = invalid as string;
       assert.equal(writeIndex(cwd, index), true);
 
       const next = buildIndex(cwd, { write: true });
@@ -197,8 +225,14 @@ test("malformed persisted Git revision metadata triggers conservative fallback",
       assert.equal(next.stats.filesHashed, first.stats.files);
       assert.equal(next.stats.metadataCacheHits, 0);
       assert.equal(next.stats.metadataCacheMisses, first.stats.files);
-      assert.equal(next.gitRevision, first.gitRevision);
+      assert.equal(next.gitRevision, head);
       assert.deepEqual(next.files, first.files);
+
+      const cached = buildIndex(cwd, { write: true });
+      assert.equal(cached.stats.filesRead, 0);
+      assert.equal(cached.stats.filesHashed, 0);
+      assert.equal(cached.stats.metadataCacheHits, first.stats.files);
+      assert.equal(cached.gitRevision, head);
     }
   } finally {
     cleanupTemp(cwd);

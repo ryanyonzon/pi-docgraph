@@ -87,6 +87,35 @@ export function resolveGitRevision(
   return resolved;
 }
 
+function resolveCanonicalGitBaseline(
+  root: string,
+  revision: unknown,
+  format: GitObjectFormat,
+): string | null {
+  if (typeof revision !== "string" || !FULL_REVISION_RE[format].test(revision)) {
+    return null;
+  }
+  const resolved = resolveGitRevision(root, revision, format);
+  if (resolved === null || resolved !== revision.toLowerCase()) return null;
+  return resolved;
+}
+
+/**
+ * Validate persisted index baseline metadata. Unlike general revision
+ * resolution, this requires the canonical full commit ID for the repository's
+ * object format and rejects abbreviated revisions even when Git can resolve
+ * them.
+ */
+export function isCanonicalGitBaseline(
+  root: string,
+  revision: unknown,
+  format?: GitObjectFormat | null,
+): boolean {
+  const repoFormat = format === undefined ? getGitObjectFormat(root) : format;
+  if (repoFormat !== "sha1" && repoFormat !== "sha256") return false;
+  return resolveCanonicalGitBaseline(root, revision, repoFormat) !== null;
+}
+
 function getGitRevisionForFormat(root: string, format: GitObjectFormat): string | null {
   const revision = resolveCommitSpec(root, "HEAD");
   return revision !== null && FULL_REVISION_RE[format].test(revision) ? revision : null;
@@ -261,10 +290,13 @@ export function getGitChangeSet(
     // A previous index without a HEAD revision cannot be compared against new commits.
     if (revision !== null) reliable = false;
   } else {
-    // Resolve the persisted baseline through Git. Malformed, incompatible,
-    // ambiguous, missing, or non-commit revisions make the baseline unreliable.
+    // Validate the persisted baseline as a canonical full commit ID. Abbreviated,
+    // malformed, incompatible, missing, or non-commit revisions make the
+    // baseline unreliable even when Git could resolve them.
     const resolvedPrevious =
-      format === null ? null : resolveGitRevision(root, previousRevision, format);
+      format === null
+        ? null
+        : resolveCanonicalGitBaseline(root, previousRevision, format);
     if (resolvedPrevious === null) {
       reliable = false;
     } else if (revision === null) {

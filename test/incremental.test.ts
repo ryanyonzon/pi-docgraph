@@ -9,6 +9,7 @@ import {
   getGitChangeSet,
   getGitDiffSince,
   getGitObjectFormat,
+  resolveGitRevision,
 } from "../src/git.ts";
 import { buildIndex, readIndex, writeIndex } from "../src/indexer.ts";
 import { makeTempRepo, cleanupTemp, writeAuthFixture, writeFiles } from "./helpers.ts";
@@ -996,7 +997,7 @@ test("NUL-delimited Git diff parsing handles rename and deletion with special fi
   }
 });
 
-test("SHA-1 Git compatibility preserves full and abbreviated revision metadata", () => {
+test("SHA-1 Git compatibility stores and trusts canonical revision metadata", () => {
   const cwd = makeTempRepo();
   try {
     writeFiles(cwd, {
@@ -1014,19 +1015,34 @@ test("SHA-1 Git compatibility preserves full and abbreviated revision metadata",
 
     const first = buildIndex(cwd, { write: true });
     assert.equal(first.gitRevision, head);
+    assert.match(first.gitRevision!, /^[0-9a-f]{40}$/);
     const files = first.stats.files;
 
     const unchanged = buildIndex(cwd, { write: true });
     assert.equal(unchanged.stats.filesRead, 0);
+    assert.equal(unchanged.stats.filesHashed, 0);
     assert.equal(unchanged.stats.metadataCacheHits, files);
 
+    // General resolution still accepts abbreviations, but persisted baseline
+    // metadata must contain the canonical full commit ID.
+    assert.equal(resolveGitRevision(cwd, head.slice(0, 12)), head);
+    assert.equal(getGitChangeSet(cwd, head.slice(0, 12)).reliable, false);
     const abbreviatedIndex = readIndex(cwd)!;
     abbreviatedIndex.gitRevision = head.slice(0, 12);
     assert.equal(writeIndex(cwd, abbreviatedIndex), true);
-    const normalized = buildIndex(cwd, { write: true });
-    assert.equal(normalized.stats.filesRead, 0);
-    assert.equal(normalized.stats.metadataCacheHits, files);
-    assert.equal(normalized.gitRevision, head);
+    const recovered = buildIndex(cwd, { write: true });
+    assert.equal(recovered.stats.filesRead, files);
+    assert.equal(recovered.stats.filesHashed, files);
+    assert.equal(recovered.stats.metadataCacheHits, 0);
+    assert.equal(recovered.stats.metadataCacheMisses, files);
+    assert.equal(recovered.stats.parsedFiles, 0);
+    assert.equal(recovered.gitRevision, head);
+
+    const cachedAfterRecovery = buildIndex(cwd, { write: true });
+    assert.equal(cachedAfterRecovery.stats.filesRead, 0);
+    assert.equal(cachedAfterRecovery.stats.filesHashed, 0);
+    assert.equal(cachedAfterRecovery.stats.metadataCacheHits, files);
+    assert.equal(cachedAfterRecovery.gitRevision, head);
 
     writeFileSync(join(cwd, "src/app.ts"), "export function app() { return 2; }\n");
     git(cwd, ["add", "src/app.ts"]);
@@ -1036,8 +1052,10 @@ test("SHA-1 Git compatibility preserves full and abbreviated revision metadata",
     assert.equal(writeIndex(cwd, committedIndex), true);
 
     const afterCommit = buildIndex(cwd, { write: true });
-    assert.equal(afterCommit.stats.filesRead, 1);
-    assert.equal(afterCommit.stats.filesHashed, 1);
+    assert.equal(afterCommit.stats.filesRead, files);
+    assert.equal(afterCommit.stats.filesHashed, files);
+    assert.equal(afterCommit.stats.metadataCacheHits, 0);
+    assert.equal(afterCommit.stats.metadataCacheMisses, files);
     assert.equal(afterCommit.stats.parsedFiles, 1);
     assert.notEqual(afterCommit.gitRevision, head);
     assert.equal(
@@ -1144,6 +1162,62 @@ test("SHA-256 Git repositories support initialization, change detection, and met
     assert.equal(unchanged.stats.parsedFiles, 0);
     assert.equal(unchanged.stats.metadataCacheHits, unchanged.stats.files);
     assert.equal(unchanged.gitRevision, nextHead);
+  } finally {
+    cleanupTemp(cwd);
+  }
+});
+
+test("abbreviated persisted SHA-256 revision triggers conservative fallback and canonical rewrite", (t) => {
+  const cwd = makeTempRepo();
+  try {
+    try {
+      git(cwd, ["init", "--object-format=sha256"]);
+    } catch {
+      t.skip(
+        "installed Git does not support SHA-256 repositories (git init --object-format=sha256 failed)",
+      );
+      return;
+    }
+    git(cwd, ["config", "user.email", "test@example.com"]);
+    git(cwd, ["config", "user.name", "Test"]);
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "sha256-abbrev-fixture" }),
+      "src/app.ts": "export const app = 1;\n",
+      "src/other.ts": "export const other = 2;\n",
+    });
+    git(cwd, ["add", "."]);
+    git(cwd, ["commit", "-m", "initial"]);
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf-8",
+    }).trim();
+    assert.equal(head.length, 64);
+
+    const first = buildIndex(cwd, { write: true });
+    assert.equal(first.gitRevision, head);
+    const files = first.stats.files;
+    const abbreviated = head.slice(0, 40);
+    assert.equal(resolveGitRevision(cwd, abbreviated), head);
+    assert.equal(getGitChangeSet(cwd, abbreviated).reliable, false);
+
+    const index = readIndex(cwd)!;
+    index.gitRevision = abbreviated;
+    assert.equal(writeIndex(cwd, index), true);
+
+    const recovered = buildIndex(cwd, { write: true });
+    assert.equal(recovered.stats.filesRead, files);
+    assert.equal(recovered.stats.filesHashed, files);
+    assert.equal(recovered.stats.metadataCacheHits, 0);
+    assert.equal(recovered.stats.metadataCacheMisses, files);
+    assert.equal(recovered.stats.parsedFiles, 0);
+    assert.equal(recovered.gitRevision, head);
+    assert.match(recovered.gitRevision!, /^[0-9a-f]{64}$/);
+
+    const cached = buildIndex(cwd, { write: true });
+    assert.equal(cached.stats.filesRead, 0);
+    assert.equal(cached.stats.filesHashed, 0);
+    assert.equal(cached.stats.metadataCacheHits, files);
+    assert.equal(cached.gitRevision, head);
   } finally {
     cleanupTemp(cwd);
   }
