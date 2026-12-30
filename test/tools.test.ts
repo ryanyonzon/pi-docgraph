@@ -49,8 +49,8 @@ test("tool schemas expose expected parameters and stay concise", () => {
       (byName[name]!.parameters as unknown as { properties: Record<string, unknown> }).properties,
     ).sort();
   assert.deepEqual(props("docgraph_init"), ["force", "projectName"]);
-  assert.deepEqual(props("docgraph_context"), ["budget", "query"]);
-  assert.deepEqual(props("docgraph_read"), ["budget", "mode", "path", "query", "section"]);
+  assert.deepEqual(props("docgraph_context"), ["budget", "budgetMode", "query"]);
+  assert.deepEqual(props("docgraph_read"), ["budget", "budgetMode", "mode", "path", "query", "section"]);
   assert.deepEqual(props("docgraph_sync"), ["action", "documents", "dryRun", "json", "path"]);
   for (const t of tools) {
     assert.ok(estimateTokens(t.description) < 80, `${t.name} description should be short`);

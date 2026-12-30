@@ -92,11 +92,29 @@ export interface Manifest {
 
 // ── Configuration ─────────────────────────────────────────────────────
 
+export type BudgetMode = "soft" | "hard";
+
+export interface BudgetReport {
+  requestedBudget: number;
+  estimatedTokens: number;
+  estimator: string;
+  budgetMode: BudgetMode;
+  overBudget: boolean;
+  contentPreserved: boolean;
+  truncated: boolean;
+  omitted: number;
+  omittedChars: number;
+  recoverable: boolean;
+  recovery?: string;
+}
+
 export interface DocgraphConfig {
   version: number;
   context: {
     defaultBudget: number;
     maximumBudget: number;
+    /** Default budget mode for context/read when a call does not specify one. */
+    budgetMode: BudgetMode;
   };
   /** Extra exclusion patterns (gitignore-style) applied to discovery. */
   exclude: string[];
@@ -410,9 +428,16 @@ export interface ContextResult {
   query: string;
   topic: string;
   budget: number;
+  requestedBudget: number;
+  budgetMode: BudgetMode;
   estimatedTokens: number;
+  overBudget: boolean;
+  contentPreserved: boolean;
+  recoverable: boolean;
   truncated: boolean;
   omitted: number;
+  omittedChars: number;
+  budgetReport: BudgetReport;
   matches: ContextMatch[];
   text: string;
   search: ContextSearchInfo;

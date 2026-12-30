@@ -1,14 +1,16 @@
-import { loadConfig, resolveBudget } from "./config.js";
+import { loadConfig, resolveBudget, resolveBudgetMode } from "./config.js";
 import { documentReasons } from "./health.js";
 import { readIndex } from "./indexer.js";
 import { loadManifest } from "./documents.js";
 import { slugifyHeading } from "./markdown.js";
 import { gitChangedPathsForBoost } from "./context-git.js";
-import { estimateTokens } from "./tokens.js";
+import { createBudgetReport, estimateTokens, fitTextToBudget } from "./tokens.js";
 import { readSearchIndexResult } from "./search-index.js";
 import { searchSourceIndex, type SourceFileMatch } from "./search-query.js";
 import { STOPWORDS, normalizeAlnum, tokenizeQuery } from "./search-text.js";
 import type {
+  BudgetMode,
+  BudgetReport,
   ContextMatch,
   ContextResult,
   ContextSearchInfo,
@@ -338,12 +340,14 @@ function symbolLabel(symbol: { name: string; kind: string }): string {
 export interface ContextOptions {
   query: string;
   budget?: number;
+  budgetMode?: BudgetMode | string;
 }
 
 export function buildContext(root: string, opts: ContextOptions): ContextResult {
   const query = (opts.query ?? "").trim();
   const config = loadConfig(root);
   const budget = resolveBudget(config, opts.budget);
+  const budgetMode = resolveBudgetMode(config, opts.budgetMode);
   const index = readIndex(root);
   if (!index) {
     throw new Error("Docgraph not initialized. Run docgraph_init first.");
@@ -353,14 +357,44 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   const modelTerms = tokenizeQuery(query);
 
   if (!query) {
-    const text = "Provide a query (module, file, symbol, route, or question).";
+    let text = "Provide a query (module, file, symbol, route, or question).";
+    const recovery = "Use a larger budget or provide a query.";
+    let truncated = false;
+    if (budgetMode === "hard" && estimateTokens(text) > budget) {
+      const fitted = fitTextToBudget(text, budget, recovery, {
+        prefixChars: text.length,
+      });
+      text = fitted.text;
+      truncated = fitted.truncated;
+    }
+    const estimatedTokens = estimateTokens(text);
+    const contentPreserved = !truncated;
+    const recoverable = truncated || estimatedTokens > budget;
+    const report = createBudgetReport({
+      requestedBudget: budget,
+      estimatedTokens,
+      budgetMode,
+      truncated,
+      omitted: 0,
+      omittedChars: 0,
+      contentPreserved,
+      recoverable,
+      ...(recoverable ? { recovery } : {}),
+    });
     return {
       query,
       topic: "CONTEXT",
       budget,
-      estimatedTokens: estimateTokens(text),
-      truncated: false,
+      requestedBudget: budget,
+      budgetMode,
+      estimatedTokens,
+      overBudget: report.overBudget,
+      contentPreserved: report.contentPreserved,
+      recoverable: report.recoverable,
+      truncated,
       omitted: 0,
+      omittedChars: 0,
+      budgetReport: report,
       matches: [],
       text,
       search: emptySearchInfo(modelTerms, "empty query"),
@@ -507,13 +541,19 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     }
   }
 
+  const matchCandidateCount = Math.max(
+    allScoredFiles.filter((s) => !s.entry.test).length,
+    matchMap.size,
+  );
   const combined = [...matchMap.values()]
     .sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
     .slice(0, 8);
 
   const topSourcePaths = combined.map((m) => m.file);
 
-  const rankedDocs = scoreDocs(docs, terms, topSourcePaths, index, queryNorm).slice(0, 6);
+  const allRankedDocs = scoreDocs(docs, terms, topSourcePaths, index, queryNorm);
+  const rankedDocs = allRankedDocs.slice(0, 6);
+  const totalDocCandidates = allRankedDocs.length;
 
   // Build final match records with related tests/routes/models/env vars.
   const matches: MatchRecord[] = combined.map((base) => {
@@ -586,43 +626,38 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     }
   }
 
-  const routes = index.routes
-    .filter(
-      (r) =>
-        topSourcePaths.includes(r.file) ||
-        terms.some((t) => includesTerm(r.path, t) || r.method.toLowerCase() === t),
-    )
-    .slice(0, 8);
-  const models = index.models
-    .filter(
-      (m) => topSourcePaths.includes(m.file) || terms.some((t) => includesTerm(m.name, t)),
-    )
-    .slice(0, 8);
-  const envVars = Object.entries(index.envVars)
-    .filter(([name, files]) => {
-      if (terms.some((t) => includesTerm(name, t))) return true;
-      return files.some((f) => topSourcePaths.includes(f));
-    })
-    .slice(0, 8)
-    .map(([name, files]) => ({ name, files }));
+  const allRoutes = index.routes.filter(
+    (r) =>
+      topSourcePaths.includes(r.file) ||
+      terms.some((t) => includesTerm(r.path, t) || r.method.toLowerCase() === t),
+  );
+  const routes = allRoutes.slice(0, 8);
+  const allModels = index.models.filter(
+    (m) => topSourcePaths.includes(m.file) || terms.some((t) => includesTerm(m.name, t)),
+  );
+  const models = allModels.slice(0, 8);
+  const allEnvVars = Object.entries(index.envVars).filter(([name, files]) => {
+    if (terms.some((t) => includesTerm(name, t))) return true;
+    return files.some((f) => topSourcePaths.includes(f));
+  });
+  const envVars = allEnvVars.slice(0, 8).map(([name, files]) => ({ name, files }));
 
-  const totalCandidates =
-    Math.max(allScoredFiles.length, matches.length) +
-    rankedDocs.length +
-    index.routes.length +
-    index.models.length +
-    Object.keys(index.envVars).length;
-
+  const totalTestCandidates = testFiles.size;
   const attachedTests = [...testFiles].sort().slice(0, 5);
 
   const sourceRecords = matches.filter((m) => m.source && m.source.length > 0);
   const fileRecords = matches.filter((m) => !m.source || m.source.length === 0);
 
   const docItems = [...rankedDocs];
+  const allSymbolItems = fileRecords.flatMap((m) =>
+    m.symbols.map((s) => `${s.name} — ${s.file}:${s.line}`),
+  );
+  const totalSymbolCandidates = new Set(allSymbolItems).size;
   const symbolItems = fileRecords.flatMap((m) =>
     m.symbols.slice(0, 4).map((s) => `${s.name} — ${s.file}:${s.line}`),
   );
-  const uniqueSymbols = [...new Set(symbolItems)].slice(0, 10);
+  const allUniqueSymbols = [...new Set(symbolItems)];
+  const uniqueSymbols = allUniqueSymbols.slice(0, 10);
   const routeItems = routes.map(
     (r) => `${r.method} ${r.path} — ${r.file}${r.line ? `:${r.line}` : ""}`,
   );
@@ -720,64 +755,6 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     env: envItems,
     tests: testItems,
   };
-  let omitted = 0;
-
-  const groupOrder: Array<keyof typeof state> = [
-    "env",
-    "models",
-    "routes",
-    "symbols",
-    "tests",
-    "docs",
-  ];
-  const totalItems = () =>
-    Object.values(state).reduce((n, arr) => n + arr.length, 0);
-
-  let text = render(state);
-  while (estimateTokens(text) > budget && totalItems() > 0) {
-    let removed = false;
-    for (const group of groupOrder) {
-      const arr = state[group] as unknown[];
-      if (arr.length > 0) {
-        arr.pop();
-        omitted++;
-        removed = true;
-        text = render(state);
-        break;
-      }
-    }
-    if (!removed) break;
-  }
-  while (estimateTokens(text) > budget && state.files.length > 1) {
-    state.files.pop();
-    omitted++;
-    text = render(state);
-  }
-  while (estimateTokens(text) > budget && state.sources.length > 1) {
-    state.sources.pop();
-    omitted++;
-    text = render(state);
-  }
-
-  if (searchInfo.executed && searchInfo.empty && matches.length > 0) {
-    text += searchIndexFailure
-      ? `\n\nSource-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
-      : "\n\nSource-content search found no sufficiently relevant lexical matches.";
-  }
-
-  const extraOmitted = Math.max(
-    0,
-    totalCandidates - (state.files.length + state.sources.length + state.docs.length),
-  );
-  if (omitted > 0 || extraOmitted > 0 || estimateTokens(text) > budget) {
-    const count = omitted + extraOmitted;
-    const note = [
-      "",
-      `Omitted ${count} lower-ranked item(s) (est. answer ${estimateTokens(text)}/${budget} tokens; estimates are chars/4).`,
-      "Refine query, raise budget, or use docgraph_read for exact docs and read for source.",
-    ].join("\n");
-    text += note;
-  }
 
   if (
     matches.length === 0 &&
@@ -787,17 +764,191 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     envVars.length === 0 &&
     attachedTests.length === 0
   ) {
-    text = searchInfo.executed
+    let text = searchInfo.executed
       ? searchIndexFailure
         ? `No indexed matches for "${query}". Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
         : `No indexed matches for "${query}". Source-content search found no sufficiently relevant lexical matches. Try a file, symbol, module, or distinctive implementation term; run docgraph_sync to refresh the index.`
       : `No indexed matches for "${query}". Try a file, symbol, or module name; run docgraph_sync to refresh the index.`;
+    const recovery = "Use a larger budget or a shorter query.";
+    let truncated = false;
+    if (budgetMode === "hard" && estimateTokens(text) > budget) {
+      const fitted = fitTextToBudget(text, budget, recovery, {
+        prefixChars: text.length,
+      });
+      text = fitted.text;
+      truncated = fitted.truncated;
+    }
+    const estimatedTokens = estimateTokens(text);
+    const contentPreserved = !truncated;
+    const recoverable = truncated || estimatedTokens > budget;
+    const budgetReport = createBudgetReport({
+      requestedBudget: budget,
+      estimatedTokens,
+      budgetMode,
+      truncated,
+      omitted: 0,
+      omittedChars: 0,
+      contentPreserved,
+      recoverable,
+      ...(recoverable ? { recovery } : {}),
+    });
+    return {
+      query,
+      topic,
+      budget,
+      requestedBudget: budget,
+      budgetMode,
+      estimatedTokens,
+      overBudget: budgetReport.overBudget,
+      contentPreserved: budgetReport.contentPreserved,
+      recoverable: budgetReport.recoverable,
+      truncated,
+      omitted: 0,
+      omittedChars: 0,
+      budgetReport,
+      matches: [],
+      text,
+      search: searchInfo,
+    };
   }
 
-  const activeFiles = new Set([
-    ...state.files.map((m) => m.file),
-    ...state.sources.map((m) => m.file),
-  ]);
+  const searchDiagnostic =
+    searchInfo.executed && searchInfo.empty && matches.length > 0
+      ? searchIndexFailure
+        ? `Source-content search unavailable (${searchIndexFailure}); run docgraph_sync to refresh the search index.`
+        : "Source-content search found no sufficiently relevant lexical matches."
+      : "";
+
+  const recoveryHint =
+    "Refine query, raise budget, or use docgraph_read for exact docs and read for source.";
+
+  const totalCandidateItems =
+    matchCandidateCount +
+    totalDocCandidates +
+    totalSymbolCandidates +
+    allRoutes.length +
+    allModels.length +
+    allEnvVars.length +
+    totalTestCandidates;
+  const shownCandidateItems = (current: typeof state) =>
+    current.files.length +
+    current.sources.length +
+    current.docs.length +
+    current.symbols.length +
+    current.routes.length +
+    current.models.length +
+    current.env.length +
+    current.tests.length;
+
+  const compose = (current: typeof state) => {
+    let text = render(current);
+    if (searchDiagnostic) text += `\n\n${searchDiagnostic}`;
+    const omittedTotal = Math.max(0, totalCandidateItems - shownCandidateItems(current));
+    const baseEstimate = estimateTokens(text);
+    if (omittedTotal > 0 || baseEstimate > budget) {
+      const note =
+        omittedTotal > 0
+          ? [
+              "",
+              `Omitted ${omittedTotal} lower-ranked item(s) (est. answer ${baseEstimate}/${budget} tokens; budgetMode=${budgetMode}; estimates are chars/4).`,
+              recoveryHint,
+            ].join("\n")
+          : [
+              "",
+              `Budget mode ${budgetMode}: estimated ${baseEstimate}/${budget} tokens; content preserved in full (estimates are chars/4).`,
+              recoveryHint,
+            ].join("\n");
+      text += note;
+    }
+    return { text, omitted: omittedTotal };
+  };
+
+  const overBudgetTarget = () => estimateTokens(compose(state).text) > budget;
+
+  const groupOrder: Array<keyof typeof state> = [
+    "env",
+    "models",
+    "routes",
+    "symbols",
+    "tests",
+    "docs",
+  ];
+
+  // Trim lower-ranked metadata groups first, then lower-ranked file/source
+  // records. Soft mode keeps the top essential match; hard mode may remove
+  // everything rather than exceed its maximum.
+  while (overBudgetTarget()) {
+    let removedOne = false;
+    for (const group of groupOrder) {
+      const arr = state[group] as unknown[];
+      if (arr.length > 0) {
+        arr.pop();
+        removedOne = true;
+        break;
+      }
+    }
+    if (!removedOne) break;
+  }
+  if (budgetMode === "soft") {
+    while (overBudgetTarget() && state.files.length > 1) {
+      state.files.pop();
+    }
+    while (overBudgetTarget() && state.sources.length > 1) {
+      state.sources.pop();
+    }
+  } else {
+    // Hard mode: drop the lowest-ranked file/source record until only the
+    // best complete result remains, then omit it too rather than exceeding.
+    while (overBudgetTarget() && state.files.length + state.sources.length > 0) {
+      const lastFile = state.files.at(-1);
+      const lastSource = state.sources.at(-1);
+      if (lastSource && (!lastFile || lastSource.score <= lastFile.score)) {
+        state.sources.pop();
+      } else {
+        state.files.pop();
+      }
+    }
+  }
+
+  const composed = compose(state);
+  let text = composed.text;
+  const omitted = composed.omitted;
+  let omittedChars = 0;
+  let truncated = omitted > 0;
+
+  if (budgetMode === "hard" && estimateTokens(text) > budget) {
+    // At this point all content items have been omitted; only the generated
+    // retrieval note/topic can be trimmed. Source-content chars omitted = 0.
+    const fitted = fitTextToBudget(text, budget, recoveryHint, {
+      prefixChars: text.length,
+    });
+    text = fitted.text;
+    omittedChars = fitted.omittedChars;
+    truncated = true;
+  }
+
+  const estimatedTokens = estimateTokens(text);
+  const contentPreserved = !truncated && omitted === 0 && omittedChars === 0;
+  const recoverable =
+    truncated || omitted > 0 || omittedChars > 0 || estimatedTokens > budget;
+  const budgetReport: BudgetReport = createBudgetReport({
+    requestedBudget: budget,
+    estimatedTokens,
+    budgetMode,
+    truncated,
+    omitted,
+    omittedChars,
+    contentPreserved,
+    recoverable,
+    ...(recoverable ? { recovery: recoveryHint } : {}),
+  });
+
+  const activeFiles = new Set(
+    [
+      ...state.files.map((m) => m.file),
+      ...state.sources.map((m) => m.file),
+    ].filter((file) => omittedChars === 0 || text.includes(file)),
+  );
   const contextMatches: ContextMatch[] = matches
     .filter((m) => activeFiles.has(m.file))
     .map((m) => ({
@@ -823,9 +974,16 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     query,
     topic,
     budget,
-    estimatedTokens: estimateTokens(text),
-    truncated: omitted > 0 || extraOmitted > 0,
-    omitted: omitted + extraOmitted,
+    requestedBudget: budget,
+    budgetMode,
+    estimatedTokens,
+    overBudget: budgetReport.overBudget,
+    contentPreserved,
+    recoverable,
+    truncated,
+    omitted,
+    omittedChars,
+    budgetReport,
     matches: contextMatches,
     text,
     search: searchInfo,

@@ -30,8 +30,8 @@
 
 ## Docgraph Usage
 
-- Use `docgraph_context` for relevant project context before reading many files. It returns structural matches and, when needed, lexical source-content file/line references (not semantic matches).
-- Use `docgraph_read` progressively (`summary`, `headings`, `section`, `relevant`, `full`). `full` is exact original content. Read source files with Pi `read`; `docgraph_read` is documentation-only.
+- Use `docgraph_context` for relevant project context before reading many files. It returns structural matches and, when needed, lexical source-content file/line references (not semantic matches). `ceil(chars/4)` estimates cover complete returned responses. `budgetMode: "soft"` is a target (may preserve essential content over budget); `"hard"` is a strict estimated maximum including headers, metadata, formatting and omission notices, enforced on error/fallback paths too. Invalid modes fall back to config (default `soft`); non-positive/non-finite/invalid budgets fall back to config defaults and clamp to `maximumBudget`. Results report estimated tokens, overflow, omissions, omitted source chars, recoverability and recovery hints.
+- Use `docgraph_read` progressively (`summary`, `headings`, `section`, `relevant`, `full`). `full` and `section` are exact in soft mode; hard mode may truncate with an explicit recoverable marker when over budget. `headings`/`summary` stay budget-trimmed and `relevant` fits/truncates within target in soft mode too. Read source files with Pi `read`; `docgraph_read` is documentation-only.
 - Use `docgraph_sync` after implementation changes to detect stale docs and structural issues.
 - Record semantic review only after comparing docs with code: `docgraph_sync` with `action: "review"` and `documents`.
 - Search results return exact paths, line ranges, and retrieval evidence; they do not return source-code snippets. Read referenced lines with Pi `read` when needed.

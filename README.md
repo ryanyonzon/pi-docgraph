@@ -50,14 +50,14 @@ The extension registers four tools:
 |------|---------|
 | `docgraph_init` | Initialize or refresh the workspace: index codebase, discover docs, write fingerprints, and create minimal docs only when missing. Idempotent; never overwrites existing docs. |
 | `docgraph_context` | Deterministic task-relevant structural context plus lexical source-content line references within a token budget. |
-| `docgraph_read` | Progressive documentation retrieval: `summary`, `headings`, `section`, `relevant`, or exact `full`. |
+| `docgraph_read` | Progressive documentation retrieval: `summary`, `headings`, `section`, `relevant`, or `full` (exact in soft mode; hard may truncate with a recovery marker). |
 | `docgraph_sync` | Refresh index, validate docs, report stale docs/status, or record an explicit semantic review attestation. |
 
 ### Examples
 
 ```text
-docgraph_context({ query: "How does authentication work?", budget: 1200 })
-docgraph_context({ query: "How does the application retry a failed payment?", budget: 1200 })
+docgraph_context({ query: "How does authentication work?", budget: 1200, budgetMode: "soft" })
+docgraph_context({ query: "How does the application retry a failed payment?", budget: 1200, budgetMode: "hard" })
 ```
 
 ```text
@@ -200,13 +200,33 @@ Structural validation (file existence, symbols, links, fingerprints, index integ
 | `summary` | L1 | Metadata, state, concise outline |
 | `section` | L2 | Exact requested section (including subsections) |
 | `relevant` | L2 | Ranked sections for a query within budget |
-| `full` | L4 | Exact complete original document |
+| `full` | L4 | Exact complete original document in soft mode; hard may truncate to budget |
 
-`full` returns the document byte-for-byte. `context` returns exact paths and symbol line ranges. When content is omitted for a budget, the response says what was omitted and how to recover it (`docgraph_read` section/full or Pi `read` for source).
+`full` returns the document byte-for-byte in `soft` budget mode (the default), even when that exceeds the target, and reports the overflow. `section` is the other soft-mode compatibility exception: over-budget section bodies are returned in full with a note. `headings` and `summary` remain budget-trimmed, and `relevant` still trims/fits ranked sections within the target (truncating an oversized first section with an explicit marker). In `hard` budget mode every read mode is a strict estimated maximum: oversized `full` or `section` content is truncated at a line boundary with an explicit omission marker and recovery hint; a larger budget or `budgetMode: "soft"` retrieves the complete original. `context` returns exact paths and symbol line ranges. When content is omitted for a budget, the response says what was omitted and how to recover it (`docgraph_read` headings/section/full or Pi `read` for source).
 
 ## Token budgets and measurement
 
-Budgets are estimated tokens using `ceil(chars / 4)` and are explicitly labelled as estimates, not tokenizer measurements. Responses trim lower-ranked items and report omissions instead of silently truncating critical details.
+Budgets are estimated tokens using `ceil(chars / 4)` over JavaScript string length (UTF-16 code units), and are explicitly labelled as estimates, not tokenizer measurements. CJK text, emoji, dense symbols, whitespace, long paths/lines, and structured metadata may estimate differently from a real tokenizer; the same deterministic estimate is used for content, formatting, metadata, and omission notices. The configured default mode is `soft` (`context.budgetMode`); callers can pass `budgetMode: "soft" | "hard"` to `docgraph_context` and `docgraph_read`, and a valid request-level mode overrides configuration. Invalid/missing mode values fall back to config (default `soft`).
+
+- **Soft (default):** target budget. Lower-ranked items are omitted with recovery hints, while essential technical content (complete `full` documents and complete `section` bodies) may exceed the target and is reported transparently. `headings`/`summary` stay budget-trimmed, and `relevant` still fits/truncates ranked sections within the target.
+- **Hard:** strict estimated maximum for the complete returned text, including document content, headers, paths, metadata, formatting, summaries, footers, omission notices, and recovery instructions. Final responses are measured after all formatting is assembled. Lower-ranked complete results are omitted first; oversized text is truncated only at recoverable line/character boundaries with an explicit omission marker. When a hard budget is smaller than normal framing/omission text, the response falls back to a minimal marker (for example `…`) while metadata reports the omission/truncation or budget constraint; it never silently exceeds the estimate. Error and fallback responses are also budget-enforced.
+
+Budget normalization: positive finite numbers are floored and clamped to `context.maximumBudget` (effective minimum 1). Zero, negative, `NaN`, infinite, non-numeric, or malformed configuration budget values fall back to the configured `defaultBudget`; malformed JSON config falls back to defaults (`defaultBudget: 1200`, `maximumBudget: 4000`, `budgetMode: "soft"`). `requestedBudget` (`budget`) reports the resolved effective budget, not an out-of-range raw value.
+
+Every context/read result and tool detail includes budget accounting:
+
+- `requestedBudget` (`budget`): resolved/clamped effective budget.
+- `estimatedTokens`: `ceil(chars / 4)` estimate of the actual final returned text.
+- `budgetMode`: resolved `soft` or `hard`.
+- `overBudget`: `estimatedTokens > requestedBudget` (false for all hard-mode responses; true for soft overflow).
+- `contentPreserved`: true only when the complete requested content was returned; false whenever content, sections, headings, or items were truncated/omitted.
+- `truncated`: true when any requested content, section, heading, or item was truncated or omitted.
+- `omitted`: count of omitted lower-ranked items/sections/headings/context candidates.
+- `omittedChars`: omitted document/source characters (excluding generated headers, footers, and omission notices); `docgraph_read` reports actual omitted source/heading characters, while `docgraph_context` returns references rather than source text and reports `0` when only generated retrieval notes are trimmed.
+- `recoverable`: true when omitted/truncated/over-budget output can be recovered with valid existing modes/paths or a larger budget; recovery instructions are provided in the report/text.
+- `budgetReport`: the same accounting plus the `estimator` label (`chars/4 (estimate, not a tokenizer)`) and `recovery` instructions when recoverable.
+
+Estimates are never reported as tokenizer measurements.
 
 `npm run benchmark` prints a JSON report of estimated retrieval overhead for this repository: tool description overhead, context injection size, full-docs baseline, progressive summary size, context query sizes, and runtime metrics from `.docgraph/metrics.json`. It measures retrieval overhead only; it is not an end-to-end coding-task benchmark or a task-success claim.
 

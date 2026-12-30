@@ -18,7 +18,15 @@ export const CONTEXT_TOOL = {
     "Retrieve deterministic task context within a token budget: structural paths, symbols, docs, tests, plus lexical source-content line ranges when structural evidence is insufficient. No embeddings or LLM calls.",
   parameters: Type.Object({
     query: Type.String({ description: "Task question, module, file, symbol, route, or keyword" }),
-    budget: Type.Optional(Type.Number({ description: "Estimated token budget" })),
+    budget: Type.Optional(
+      Type.Number({ description: "Estimated token budget (ceil(chars/4) estimate, not a tokenizer)" }),
+    ),
+    budgetMode: Type.Optional(
+      Type.Union([Type.Literal("soft"), Type.Literal("hard")], {
+        description:
+          "soft (target, preserve essential content) or hard (strict estimated max for whole response)",
+      }),
+    ),
   }),
 };
 
@@ -26,7 +34,7 @@ export const READ_TOOL = {
   name: "docgraph_read",
   label: "Docgraph Read",
   description:
-    "Read documentation progressively: summary, headings, section, relevant, or full. Exact content is preserved; omitted content stays recoverable.",
+    "Read docs progressively: summary, headings, section, relevant, or full. Soft preserves exact full/section content; hard truncates to a strict estimated budget with recovery.",
   parameters: Type.Object({
     path: Type.String({ description: "Document path (e.g. docs/OVERVIEW.md)" }),
     mode: Type.Optional(
@@ -40,7 +48,15 @@ export const READ_TOOL = {
     ),
     section: Type.Optional(Type.String({ description: "Heading text or slug for section mode" })),
     query: Type.Optional(Type.String({ description: "Query for relevant mode" })),
-    budget: Type.Optional(Type.Number({ description: "Estimated token budget" })),
+    budget: Type.Optional(
+      Type.Number({ description: "Estimated token budget (ceil(chars/4) estimate, not a tokenizer)" }),
+    ),
+    budgetMode: Type.Optional(
+      Type.Union([Type.Literal("soft"), Type.Literal("hard")], {
+        description:
+          "soft (target, preserve essential content) or hard (strict estimated max for whole response)",
+      }),
+    ),
   }),
 };
 

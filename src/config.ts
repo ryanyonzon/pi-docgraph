@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import type { CachedConfigFile, DocgraphConfig } from "./types.js";
+import type { BudgetMode, CachedConfigFile, DocgraphConfig } from "./types.js";
 import { CONFIG_VERSION } from "./types.js";
 import {
   resolveRepoPath,
@@ -21,6 +21,7 @@ export const DEFAULT_CONFIG: DocgraphConfig = {
   context: {
     defaultBudget: 1200,
     maximumBudget: 4000,
+    budgetMode: "soft",
   },
   exclude: [],
   indexing: {
@@ -54,11 +55,14 @@ function parseConfig(raw: string): DocgraphConfig {
       parsed.context?.maximumBudget,
       DEFAULT_CONFIG.context.maximumBudget,
     );
+    const budgetMode: BudgetMode =
+      parsed.context?.budgetMode === "hard" ? "hard" : "soft";
     return {
       version: CONFIG_VERSION,
       context: {
         defaultBudget: Math.min(defaultBudget, maximumBudget),
         maximumBudget,
+        budgetMode,
       },
       exclude: Array.isArray(parsed.exclude)
         ? parsed.exclude.filter((p): p is string => typeof p === "string" && p.length > 0)
@@ -168,6 +172,11 @@ export function ensureConfig(root: string): boolean {
   return writeGenerated(root, CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n");
 }
 
+/**
+ * Normalize a requested budget: finite positive numbers are floored and
+ * clamped to [1, maximumBudget]; non-positive, non-finite, or non-numeric
+ * values fall back to the configured defaultBudget.
+ */
 export function resolveBudget(
   config: DocgraphConfig,
   requested?: number,
@@ -175,4 +184,13 @@ export function resolveBudget(
   const max = config.context.maximumBudget;
   const value = positiveInt(requested, config.context.defaultBudget);
   return Math.max(1, Math.min(value, max));
+}
+
+/** Request-level mode overrides config when valid; invalid values fall back to config. */
+export function resolveBudgetMode(
+  config: DocgraphConfig,
+  requested?: unknown,
+): BudgetMode {
+  if (requested === "hard" || requested === "soft") return requested;
+  return config.context.budgetMode;
 }
