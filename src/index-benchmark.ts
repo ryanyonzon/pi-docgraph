@@ -77,6 +77,15 @@ export interface IndexBenchmarkOperations {
   filesystemStatOperations: number;
   directoryEntriesRead: number;
   skippedAnalysisFiles: number;
+  searchFilesDiscovered: number;
+  searchFilesIndexed: number;
+  searchFilesReused: number;
+  searchFilesRemoved: number;
+  searchFilesSkipped: number;
+  searchBytesProcessed: number;
+  searchCacheHits: number;
+  searchCacheMisses: number;
+  searchIndexReads: number;
 }
 
 function operationsFromStats(stats: IndexingStats): IndexBenchmarkOperations {
@@ -106,6 +115,15 @@ function operationsFromStats(stats: IndexingStats): IndexBenchmarkOperations {
     filesystemStatOperations: stats.filesystemStatOperations,
     directoryEntriesRead: stats.directoryEntriesRead,
     skippedAnalysisFiles: stats.skippedAnalysisFiles,
+    searchFilesDiscovered: stats.search.searchableFiles,
+    searchFilesIndexed: stats.search.filesIndexed,
+    searchFilesReused: stats.search.filesReused,
+    searchFilesRemoved: stats.search.filesRemoved,
+    searchFilesSkipped: stats.search.filesSkipped,
+    searchBytesProcessed: stats.search.bytesProcessed,
+    searchCacheHits: stats.search.cacheHits,
+    searchCacheMisses: stats.search.cacheMisses,
+    searchIndexReads: stats.search.indexReads,
   };
 }
 

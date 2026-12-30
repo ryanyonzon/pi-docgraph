@@ -53,7 +53,15 @@ export function registerDocgraphContext(pi: ExtensionAPI): void {
               file: m.file,
               symbols: m.symbols.map((s) => s.name),
               docs: m.docs.map((d) => d.path),
+              ...(m.source ? { source: m.source } : {}),
             })),
+            search: {
+              executed: result.search.executed,
+              reason: result.search.reason,
+              returnedFiles: result.search.returnedFiles,
+              returnedSnippets: result.search.returnedSnippets,
+              sourceReads: result.search.sourceReads,
+            },
             state: { initialized: true, schemaVersion: SCHEMA_VERSION },
           },
         };

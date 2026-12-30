@@ -1,6 +1,7 @@
 import { INDEX_PATH, MANIFEST_PATH } from "./config.js";
 import { buildManifest, loadManifest, recordReview, writeManifest, type ReviewRecord } from "./documents.js";
-import { buildIndex, readIndex, writeIndex } from "./indexer.js";
+import { buildIndexWithSearch, readIndex, writeIndex } from "./indexer.js";
+import { writeSearchIndex, type SearchIndex } from "./search-index.js";
 import { safeExists } from "./security.js";
 import { buildStatusReport, collectChangedFiles, type StatusReport } from "./health.js";
 import type { Manifest, ProjectIndex } from "./types.js";
@@ -8,6 +9,12 @@ import type { Manifest, ProjectIndex } from "./types.js";
 function missingPersistenceError(kind: "index" | "manifest"): Error {
   return new Error(
     `Failed to persist Docgraph ${kind} (.docgraph/${kind}.json). Check repository write permissions.`,
+  );
+}
+
+function missingSearchPersistenceError(): Error {
+  return new Error(
+    "Failed to persist Docgraph search index (.docgraph/search-index.json). Check repository write permissions.",
   );
 }
 
@@ -28,6 +35,8 @@ export interface WorkspaceSnapshot {
   oldIndex: ProjectIndex | null;
   changedFiles: ReturnType<typeof collectChangedFiles>;
   report: StatusReport;
+  searchIndex: SearchIndex;
+  searchChanged: boolean;
 }
 
 export interface RefreshOptions {
@@ -47,11 +56,12 @@ export function refreshWorkspace(
   const write = opts.write !== false;
   const oldIndex = readIndex(root);
   const existingManifest = loadManifest(root);
-  const index = buildIndex(root, {
+  const built = buildIndexWithSearch(root, {
     previous: oldIndex,
     force: opts.force,
     write: false,
   });
+  const index = built.index;
   const manifest = buildManifest(root, index, existingManifest);
   const changedFiles = collectChangedFiles(
     root,
@@ -66,13 +76,24 @@ export function refreshWorkspace(
   });
 
   if (write) {
+    if (built.searchChanged && !writeSearchIndex(root, built.searchIndex)) {
+      throw missingSearchPersistenceError();
+    }
     if (!writeIndex(root, index)) throw missingPersistenceError("index");
     if (opts.createManifest !== false && !writeManifest(root, manifest)) {
       throw missingPersistenceError("manifest");
     }
   }
 
-  return { index, manifest, oldIndex, changedFiles, report };
+  return {
+    index,
+    manifest,
+    oldIndex,
+    changedFiles,
+    report,
+    searchIndex: built.searchIndex,
+    searchChanged: built.searchChanged,
+  };
 }
 
 export interface SyncOptions {
@@ -137,6 +158,9 @@ export function reviewService(
   const report = buildStatusReport(manifest, snapshot.index, snapshot.changedFiles, {
     initialized: true,
   });
+  if (snapshot.searchChanged && !writeSearchIndex(root, snapshot.searchIndex)) {
+    throw missingSearchPersistenceError();
+  }
   if (!writeIndex(root, snapshot.index)) throw missingPersistenceError("index");
   if (!writeManifest(root, manifest)) throw missingPersistenceError("manifest");
   return { manifest, reviewed, missing, report, index: snapshot.index };

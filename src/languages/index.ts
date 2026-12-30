@@ -5,7 +5,7 @@ import { typescriptAdapter } from "./typescript.js";
 const adapters: LanguageAdapter[] = [typescriptAdapter];
 
 /** Bump when the analysis/extraction format changes for all adapters. */
-export const INDEX_ANALYSIS_VERSION = 1;
+export const INDEX_ANALYSIS_VERSION = 2;
 
 /**
  * Analysis is cached per source path: adapters receive `relPath` and may derive

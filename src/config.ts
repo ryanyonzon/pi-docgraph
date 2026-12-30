@@ -14,6 +14,7 @@ export const CONFIG_PATH = ".docgraph/config.json";
 export const INDEX_PATH = ".docgraph/index.json";
 export const MANIFEST_PATH = ".docgraph/manifest.json";
 export const METRICS_PATH = ".docgraph/metrics.json";
+export const SEARCH_INDEX_PATH = ".docgraph/search-index.json";
 
 export const DEFAULT_CONFIG: DocgraphConfig = {
   version: CONFIG_VERSION,

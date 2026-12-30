@@ -34,3 +34,6 @@ coverage/
 
 # Docgraph runtime metrics
 .docgraph/metrics.json
+
+# Docgraph generated search index
+.docgraph/search-index.json

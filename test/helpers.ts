@@ -333,3 +333,42 @@ User records are defined in \`src/models/user.ts\`.
 `,
   });
 }
+
+/** Write a small fixture whose implementation is discoverable through source content. */
+export function writeSearchFixture(cwd: string): void {
+  writeFiles(cwd, {
+    "package.json": JSON.stringify(
+      {
+        name: "search-fixture",
+        version: "1.0.0",
+        scripts: { test: "vitest" },
+      },
+      null,
+      2,
+    ),
+    ".gitignore": "ignored/\n",
+    "src/ledger/engine.ts": [
+      "export class LedgerEngine {",
+      "  run(amount: number) {",
+      "    // Retry a failed payment when the gateway times out.",
+      "    let attempts = 0;",
+      "    while (attempts < 3) {",
+      "      attempts += 1;",
+      "    }",
+      '    throw new Error("payment retry exhausted");',
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "src/reports/summary.ts": `export function summary() {\n  return "payment report";\n}\n`,
+    "src/storage/client.ts": `export class StoreClient {\n  execute() {\n    // rollback transaction on database failure\n    return "rollback";\n  }\n}\n`,
+    "src/workers/mailer.ts": `export function send() {\n  // failed email notification is queued for recovery\n  return "notification";\n}\n`,
+    "src/lexical/phrase.ts": `export function runPhrase() {\n  return "alpha beta gamma";\n}\n`,
+    "src/lexical/fragments.ts": `export function runFragments() {\n  return "alpha delta beta gamma";\n}\n`,
+    "db/migrations/001_sessions.sql": `-- session expiration cleanup: expire stale session records\nUPDATE sessions SET expired = true WHERE last_seen < now();\n`,
+    "config/limits.yaml": `rate_limiting:\n  max_requests: 5\n  window_seconds: 60\n`,
+    ".env": "PAYMENT_SECRET=so-secret-never-index\n",
+    "secrets/token.ts": `export const tokenValue = "never-index-this";\n`,
+    "ignored/generated.ts": `export const ignoredValue = "ignored-never-index";\n`,
+  });
+}

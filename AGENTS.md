@@ -6,7 +6,7 @@
 >
 > **Source of Truth:** Codebase (implementation is authoritative)
 >
-> **Last Updated:** 2026-12-29
+> **Last Updated:** 2026-12-30
 >
 > **Depends On:** None
 >
@@ -16,7 +16,7 @@
 
 ## Project Context
 
-`@ryanyonzon/pi-docgraph` is a Pi coding agent extension for AI-native codebase intelligence and documentation. Entry point: `src/index.ts`, registering 4 tools (`docgraph_init`, `docgraph_context`, `docgraph_read`, `docgraph_sync`), 4 slash commands (`/docgraph:init`, `/docgraph:index`, `/docgraph:sync`, `/docgraph:status`), and 2 event handlers (`session_start`, `before_agent_start`). CLI: `src/cli.ts` (bin `pi-docgraph` from `dist/cli.js`). Architecture: [docs/OVERVIEW.md](docs/OVERVIEW.md).
+`@ryanyonzon/pi-docgraph` is a Pi coding agent extension for AI-native codebase intelligence and documentation. Entry point: `src/index.ts`, registering 4 tools (`docgraph_init`, `docgraph_context`, `docgraph_read`, `docgraph_sync`), 4 slash commands (`/docgraph:init`, `/docgraph:index`, `/docgraph:sync`, `/docgraph:status`), and 2 event handlers (`session_start`, `before_agent_start`). CLI: `src/cli.ts` (bin `pi-docgraph` from `dist/cli.js`). `docgraph_context` combines structural retrieval with deterministic lexical source-content fallback (line ranges via `.docgraph/search-index.json`); it is not semantic search. Architecture: [docs/OVERVIEW.md](docs/OVERVIEW.md).
 
 ## Commands
 
@@ -30,8 +30,8 @@
 
 ## Docgraph Usage
 
-- Use `docgraph_context` for relevant project context before reading many files.
-- Use `docgraph_read` progressively (`summary`, `headings`, `section`, `relevant`, `full`). `full` is exact original content.
+- Use `docgraph_context` for relevant project context before reading many files. It returns structural matches and, when needed, lexical source-content file/line references (not semantic matches).
+- Use `docgraph_read` progressively (`summary`, `headings`, `section`, `relevant`, `full`). `full` is exact original content. Read source files with Pi `read`; `docgraph_read` is documentation-only.
 - Use `docgraph_sync` after implementation changes to detect stale docs and structural issues.
 - Record semantic review only after comparing docs with code: `docgraph_sync` with `action: "review"` and `documents`.
 - Never treat `Last Updated` or a successful sync as proof of semantic accuracy.
@@ -40,10 +40,10 @@
 ## Conventions
 
 - **ESM + strict TypeScript** (NodeNext): production imports use `.js` extensions; tests import `.ts` extensions.
-- One responsibility per file: tools in `src/tools/`, commands in `src/commands/`, events in `src/events/`, shared logic in focused root modules (`security.ts`, `scan.ts`, `indexer.ts`, `documents.ts`, `markdown.ts`, `sync.ts`, `health.ts`, `context.ts`, `read.ts`, `config.ts`, `metrics.ts`, `scaffold.ts`, `init.ts`, `cli.ts`). Registration functions are named `registerDocgraph*`.
+- One responsibility per file: tools in `src/tools/`, commands in `src/commands/`, events in `src/events/`, shared logic in focused root modules (`security.ts`, `scan.ts`, `indexer.ts`, `file-policy.ts`, `search-text.ts`, `search-index.ts`, `search-query.ts`, `documents.ts`, `markdown.ts`, `sync.ts`, `health.ts`, `context.ts`, `read.ts`, `config.ts`, `metrics.ts`, `scaffold.ts`, `init.ts`, `cli.ts`). Registration functions are named `registerDocgraph*`.
 - Language adapters live under `src/languages/`; TypeScript/JavaScript get AST analysis, unsupported languages file-level only.
 - Tests use `node:test` + `node:assert/strict` with helpers from `test/helpers.ts`.
-- **Testing is mandatory; TDD is selective.** Validate every meaningful change in proportion to risk. Prefer behavior-focused tests and the smallest meaningful validation strategy.
+- **Testing is mandatory; TDD is selective.** Validate every meaningful change in proportion to risk. Prefer behavior-focused tests and the smallest meaningful validation strategy. Search changes must preserve incremental posting correctness, ranking determinism, exact line references, and P1 security/exclusion boundaries.
 - Conventional commits (`fix:`, `feat:`, `test:`, `docs:`, ...).
 - Codebase is authoritative; update docs when they disagree.
 
@@ -74,7 +74,7 @@
 
 ## Constraints
 
-- Core direction: discovery, documentation integrity, context retrieval, token optimization.
+- Core direction: discovery, documentation integrity, deterministic structural + lexical context retrieval, token optimization.
 - Do not add ticket/Kanban management, roadmaps, backlogs, semantic search/embeddings, or mandatory LLM calls.
 - Keep automatic context injection minimal; keep tool descriptions and responses concise.
 - Keep structural validation separate from semantic verification; never auto-verify docs.

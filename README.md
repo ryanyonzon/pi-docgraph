@@ -21,11 +21,11 @@ Core principle: **code is always the source of truth**. Documentation explains a
 ## What it does
 
 - **Discover** the codebase deterministically: filesystem, package metadata, stack, workspaces, entry points, TypeScript/JavaScript symbols, imports/exports, routes, models, environment variable names, tests, and fingerprints.
-- **Retrieve** only what a task needs: `docgraph_context` returns ranked paths, symbols, docs, tests, routes, and doc status within a token budget.
+- **Retrieve** only what a task needs: `docgraph_context` returns ranked paths, symbols, docs, tests, routes, and deterministic lexical source-content line references within a token budget.
 - **Verify** documentation against implementation: `docgraph_sync` compares source fingerprints, validates files/symbols/links, identifies affected docs, and reports structural issues separately from semantic review.
 - **Optimize** context: progressive `docgraph_read` modes (`summary`, `headings`, `section`, `relevant`, `full`), minimal automatic context injection, incremental indexing, and bounded responses.
 
-Indexing is deterministic and incremental: unchanged same-path files reuse validated metadata cache, Git repositories detect SHA-1 or SHA-256 object formats, require persisted baselines to be canonical full commit IDs, resolve general revision references through Git (including unambiguous abbreviations) and track committed changes since the stored revision separately from working-tree/staged status, so previously indexed unchanged dirty files stay cached while committed changes and dirty-state transitions are verified; abbreviated, invalid, or incompatible Git baselines fall back to conservative content verification; changed files verify content hashes, renamed/moved or extension-changed paths are re-analyzed (analysis can depend on path, extension, and directory structure), and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. Parsed package/workspace/config metadata is cached by content fingerprint and validated with file metadata. Indexing statistics distinguish primary source/config content reads and hashes/AST parses from ancillary metadata reads and filesystem metadata operations. No embeddings, vector databases, semantic search services, or external inference APIs are used.
+Indexing is deterministic and incremental: unchanged same-path files reuse validated metadata cache, Git repositories detect SHA-1 or SHA-256 object formats, require persisted baselines to be canonical full commit IDs, resolve general revision references through Git (including unambiguous abbreviations) and track committed changes since the stored revision separately from working-tree/staged status, so previously indexed unchanged dirty files stay cached while committed changes and dirty-state transitions are verified; abbreviated, invalid, or incompatible Git baselines fall back to conservative content verification; changed files verify content hashes, renamed/moved or extension-changed paths are re-analyzed (analysis can depend on path, extension, and directory structure), and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. Parsed package/workspace/config metadata is cached by content fingerprint and validated with file metadata. A separate versioned lexical search index tracks searchable source content incrementally using the same discovery, Git, fingerprint, and security rules. Indexing statistics distinguish primary source/config content reads and hashes/AST parses from ancillary metadata reads, filesystem metadata operations, and search-index work. No embeddings, vector databases, semantic search services, or external inference APIs are used.
 
 ## Installation
 
@@ -49,7 +49,7 @@ The extension registers four tools:
 | Tool | Purpose |
 |------|---------|
 | `docgraph_init` | Initialize or refresh the workspace: index codebase, discover docs, write fingerprints, and create minimal docs only when missing. Idempotent; never overwrites existing docs. |
-| `docgraph_context` | Deterministic task-relevant context within a token budget. |
+| `docgraph_context` | Deterministic task-relevant structural context plus lexical source-content line references within a token budget. |
 | `docgraph_read` | Progressive documentation retrieval: `summary`, `headings`, `section`, `relevant`, or exact `full`. |
 | `docgraph_sync` | Refresh index, validate docs, report stale docs/status, or record an explicit semantic review attestation. |
 
@@ -57,6 +57,7 @@ The extension registers four tools:
 
 ```text
 docgraph_context({ query: "How does authentication work?", budget: 1200 })
+docgraph_context({ query: "How does the application retry a failed payment?", budget: 1200 })
 ```
 
 ```text
@@ -119,6 +120,7 @@ project/
 └── .docgraph/
     ├── config.json
     ├── index.json
+    ├── search-index.json
     ├── manifest.json
     └── metrics.json   (runtime measurement, optional)
 ```
@@ -131,6 +133,12 @@ project/
 - directories, entry points, important files
 - per-file fingerprints, symbols, imports, exports, routes, env names, models
 - internal dependencies, aggregated routes, models, env vars, tests and test targets
+
+`.docgraph/search-index.json` is a versioned lexical source-content index (analyzer/schema/config-hash versioned, atomically written):
+
+- repository-relative file fingerprints and filesystem cache metadata (no duplicated source content)
+- inverted term postings with line numbers and token positions for snippet ranges and exact-phrase checks
+- skipped oversized files with reason metadata; binary/secret/excluded/ignored files are not indexed
 
 `.docgraph/manifest.json` tracks documentation:
 
@@ -168,6 +176,17 @@ Exclusions are gitignore-style patterns applied in addition to `.gitignore`. `in
 
 Structural validation (file existence, symbols, links, fingerprints, index integrity) is deterministic. Semantic verification requires examining the implementation; `docgraph_sync` reports structural results and never claims semantic verification by itself.
 
+## Deterministic source-content retrieval
+
+`docgraph_context` performs deterministic **lexical** source-content search, not semantic search. When existing structural retrieval (file/symbol/module/route/model/env/docs metadata) is insufficient, it consults the local `.docgraph/search-index.json` inverted index and returns exact repository-relative paths plus line ranges, match type, associated symbol when available, and a short retrieval reason.
+
+- Content: existing indexed code/config files plus explicit text implementation extensions (`.sql`, `.json`, `.yaml`, `.yml`, `.toml`, shell scripts); markdown docs remain in the manifest, and the scanner's gitignore/exclusion/secret/binary/symlink rules apply before content is considered.
+- Tokenization: case-insensitive camelCase/PascalCase/snake_case/kebab-case/acronym splitting with a small conservative stopword list. Negation/exclusion terms (`not`, `no`, `never`, `without`, `except`, `only`) are preserved. No stemmer, NLP, embeddings, or LLM.
+- Ranking: deterministic BM25-style term scoring with query-term coverage, exact phrase/identifier bonuses, exact symbol and path bonuses, test-file down-weighting, and stable score/path/line tie-breaking. Noise filtering requires multiple query terms, minimum coverage/score, and bounded results/snippets with overlapping ranges merged.
+- Incremental lifecycle: new/modified/deleted/renamed files update only affected postings using the same metadata/Git/fingerprint caches as the structural index. Analyzer, schema, config/exclusion, or index corruption invalidates safely; search index persistence is atomic and failure is reported before the project index is marked current.
+- Limits and privacy: source content is never duplicated into the index; retrieval returns line references and does not reread source files. Large files above `indexing.maxAnalysisBytes` are fingerprinted structurally where applicable but skipped from search and recorded as skipped. Secret/credential files, symlink aliases, binaries, ignored files, and generated metadata never enter the index.
+- Limitation: lexical matching cannot infer synonyms or semantic intent. If a query uses words absent from source content and metadata, no match is returned; the response explicitly reports when no sufficiently relevant lexical matches exist. Use Pi's `read` tool to inspect the referenced source lines.
+
 ## Progressive reading
 
 | Mode | Level | Purpose |
@@ -186,7 +205,7 @@ Budgets are estimated tokens using `ceil(chars / 4)` and are explicitly labelled
 
 `npm run benchmark` prints a JSON report of estimated retrieval overhead for this repository: tool description overhead, context injection size, full-docs baseline, progressive summary size, context query sizes, and runtime metrics from `.docgraph/metrics.json`. It measures retrieval overhead only; it is not an end-to-end coding-task benchmark or a task-success claim.
 
-`npm run benchmark:index` runs an indexing benchmark over clearly labelled synthetic fixtures (default 52 and 200 files; pass `-- --files 52,200,1000,10000` for larger opt-in sizes). Each scenario (initial, unchanged, single/multiple-file modification, first dirty index, repeated dirty working tree, commit transition, post-commit unchanged, deletion, rename, large file) runs warm-up plus repeated iterations and reports min/median/p95/max elapsed time alongside per-iteration operation counts from the index statistics. These are synthetic-fixture measurements, not general claims about arbitrary repositories.
+`npm run benchmark:index` runs an indexing benchmark over clearly labelled synthetic fixtures (default 52 and 200 files; pass `-- --files 52,200,1000,10000` for larger opt-in sizes). Each scenario (initial, unchanged, single/multiple-file modification, first dirty index, repeated dirty working tree, commit transition, post-commit unchanged, deletion, rename, large file) runs warm-up plus repeated iterations and reports min/median/p95/max elapsed time alongside per-iteration operation counts from the index and search-index statistics. These are synthetic-fixture measurements, not general claims about arbitrary repositories.
 
 Runtime metrics (where practical) record: tool response size/token estimates, context injection size, latency, cache hits/misses, repeated reads, and recovery reads. Events are bounded and never store source or secret values.
 
@@ -194,7 +213,7 @@ Runtime metrics (where practical) record: tool response size/token estimates, co
 
 - Repository-root containment checks reject absolute paths, `..` traversal, NUL bytes, and symlinks escaping the root.
 - Writes are restricted to `.docgraph/*` generated metadata and new approved docs (`README.md`, `AGENTS.md`, `docs/**/*.md`). Existing docs are never overwritten. Source files are never modified.
-- Secrets and credential files (`.env*` except examples, keys, certificates, credential files, `.aws`/`.ssh`) are excluded from discovery and indexing.
+- Secrets and credential files (`.env*` except examples, keys, certificates, credential files, `.aws`/`.ssh`) are excluded from discovery, structural indexing, and source-content search indexing.
 - Only environment variable **names** are indexed, never values.
 - `.gitignore` and configured exclusions are respected; symlinked directories are not followed; binaries and lockfiles are skipped.
 - Streaming file hashing uses the same containment, symlink, secret, and binary checks as normal reads.
@@ -213,7 +232,7 @@ npm run benchmark:index  # synthetic indexing benchmark (repeated measurements)
 
 Testing is mandatory and validation should match risk: focused tests during development, broader regression tests for substantial or shared changes, and `npm run check`, `npm run test:types`, and `npm run build` as applicable. TDD is encouraged for bug fixes, core logic, and security-sensitive work, but is not required for documentation or low-risk changes. See [AGENTS.md](AGENTS.md) for the full testing and validation guidelines.
 
-Project structure: `src/index.ts` registers 4 tools, 4 commands, and 2 event handlers. Core modules cover discovery/indexing (`scan.ts`, `indexer.ts`, `languages/`), markdown/docs (`markdown.ts`, `documents.ts`), sync/health (`sync.ts`, `health.ts`), retrieval (`context.ts`, `read.ts`), security (`security.ts`), config/metrics/benchmark, CLI (`cli.ts`), and Pi integration (`tools/`, `commands/`, `events/`). See [docs/OVERVIEW.md](docs/OVERVIEW.md).
+Project structure: `src/index.ts` registers 4 tools, 4 commands, and 2 event handlers. Core modules cover discovery/indexing (`scan.ts`, `indexer.ts`, `file-policy.ts`, `languages/`), lexical search (`search-text.ts`, `search-index.ts`, `search-query.ts`), markdown/docs (`markdown.ts`, `documents.ts`), sync/health (`sync.ts`, `health.ts`), retrieval (`context.ts`, `read.ts`), security (`security.ts`), config/metrics/benchmark, CLI (`cli.ts`), and Pi integration (`tools/`, `commands/`, `events/`). See [docs/OVERVIEW.md](docs/OVERVIEW.md).
 
 ## Documentation
 

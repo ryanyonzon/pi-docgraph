@@ -2,6 +2,20 @@ import { basename, posix } from "node:path";
 
 import { INDEX_PATH, loadConfigForIndex } from "./config.js";
 import { getGitChangeSet } from "./git.js";
+import {
+  isConfigPath,
+  isIndexable,
+  isSearchablePath,
+  isTestPath,
+} from "./file-policy.js";
+import {
+  SEARCH_ANALYZER_VERSION,
+  createSearchIndexAccumulator,
+  readSearchIndex,
+  searchConfigHash,
+  writeSearchIndex,
+  type SearchIndex,
+} from "./search-index.js";
 import { scanRepoFilesDetailed, type ScannedFile } from "./scan.js";
 import {
   safeExists,
@@ -28,21 +42,18 @@ import type {
   ProjectIndex,
   ProjectStack,
   RouteInfo,
+  SearchIndexingStats,
   SymbolInfo,
 } from "./types.js";
 import { INDEX_VERSION } from "./types.js";
 import { sameFileMetadata, sha256 } from "./utils.js";
 
 export { sha256 };
+export { isSearchablePath, isTestPath } from "./file-policy.js";
+export { writeSearchIndex, readSearchIndex } from "./search-index.js";
 
 /** Bump when cached package/workspace/config parsing behavior changes. */
 const METADATA_CACHE_VERSION = 1;
-
-const CODE_EXTENSIONS = new Set([
-  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-  ".py", ".go", ".rs", ".rb", ".java", ".cs", ".php",
-  ".swift", ".kt", ".vue", ".svelte", ".css", ".html", ".prisma", ".sh",
-]);
 
 const NON_LANGUAGE_NAMES = new Set(["JSON", "YAML", "TOML", "Unknown"]);
 
@@ -75,30 +86,6 @@ const FRAMEWORK_MAP: Array<[RegExp, string]> = [
   [/^cypress$/, "Cypress"],
   [/^typescript$/, "TypeScript"],
 ];
-
-const CONFIG_FILE_RE =
-  /(^|\/)(package\.json|tsconfig[^/]*\.json|jsconfig\.json|[^/]*\.config\.(ts|js|mjs|cjs|json)|\.eslintrc[^/]*|pyproject\.toml|Cargo\.toml|go\.mod|Dockerfile|docker-compose[^/]*|Makefile|prisma\/schema\.prisma)$/i;
-
-function isConfigPath(relPath: string): boolean {
-  return CONFIG_FILE_RE.test(relPath);
-}
-
-function isIndexable(relPath: string): boolean {
-  if (/\.(md|mdx)$/i.test(relPath)) return false;
-  const lower = relPath.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  const ext = dot >= 0 ? lower.slice(dot) : "";
-  if (CODE_EXTENSIONS.has(ext)) return true;
-  if (isConfigPath(relPath)) return true;
-  return false;
-}
-
-export function isTestPath(relPath: string): boolean {
-  return (
-    /(^|\/)(__tests__|tests?)\//.test(relPath) ||
-    /\.(test|spec)\.[cm]?[jt]sx?$/i.test(relPath)
-  );
-}
 
 type PackageJson = PackageJsonMetadata;
 
@@ -325,6 +312,12 @@ export interface BuildIndexResult {
   changed: boolean;
 }
 
+export interface BuildIndexWithSearchResult {
+  index: ProjectIndex;
+  searchIndex: SearchIndex;
+  searchChanged: boolean;
+}
+
 function metadataFromScan(file: ScannedFile): Pick<IndexedFile, "mtimeNs" | "ctimeNs" | "ino" | "dev"> {
   return {
     mtimeNs: file.mtimeNs,
@@ -403,6 +396,24 @@ export function writeIndex(root: string, index: ProjectIndex): boolean {
   return writeGenerated(root, INDEX_PATH, JSON.stringify(index));
 }
 
+function emptySearchIndexingStats(): SearchIndexingStats {
+  return {
+    searchableFiles: 0,
+    filesIndexed: 0,
+    filesReused: 0,
+    filesRemoved: 0,
+    filesSkipped: 0,
+    bytesProcessed: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    indexReads: 0,
+    indexBytesRead: 0,
+    totalFiles: 0,
+    totalTerms: 0,
+    durationMs: 0,
+  };
+}
+
 function emptyIndexingStats(): IndexingStats {
   return {
     discoveredFiles: 0,
@@ -436,10 +447,14 @@ function emptyIndexingStats(): IndexingStats {
     directoryEntriesRead: 0,
     skippedAnalysisFiles: 0,
     durationMs: 0,
+    search: emptySearchIndexingStats(),
   };
 }
 
-export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectIndex {
+export function buildIndexWithSearch(
+  root: string,
+  opts: BuildIndexOptions = {},
+): BuildIndexWithSearchResult {
   const started = Date.now();
   const stats = emptyIndexingStats();
   const observer: FsObserver = {
@@ -514,10 +529,66 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
   const gitWorkingTreePaths = new Set(gitState.available ? gitState.workingTreePaths : []);
   const gitRevisionPaths = new Set(gitTrusted ? gitState.revisionPaths : []);
 
+  const searchStarted = Date.now();
+  let searchIndexReads = 0;
+  let searchIndexBytesRead = 0;
+  const previousSearch = opts.force
+    ? null
+    : readSearchIndex(root, {
+        config,
+        observer,
+        onRead(bytes) {
+          searchIndexReads++;
+          searchIndexBytesRead += bytes;
+        },
+      });
+  const searchAccumulator = createSearchIndexAccumulator(
+    previousSearch,
+    searchConfigHash(config),
+  );
+  const searchMetadataTrusted =
+    previousSearch !== null && (!gitState.available || gitState.reliable);
+  const searchGitTrusted =
+    previousSearch !== null && gitState.available && gitState.reliable;
+  const searchChangedByGit = (relPath: string, gitDirty: boolean | undefined) => {
+    if (!searchGitTrusted) return false;
+    if (gitRevisionPaths.has(relPath)) return true;
+    const oldSearch = previousSearch?.files[relPath];
+    return oldSearch !== undefined && oldSearch.gitDirty !== gitDirty;
+  };
+
   const oldFiles = previous?.files ?? {};
   const files: Record<string, IndexedFile> = {};
   const packageJsonContent = new Map<string, string>();
   const maxAnalysisBytes = config.indexing.maxAnalysisBytes;
+
+  const processSearchContent = (
+    relPath: string,
+    content: string,
+    hash: string,
+    scannedFile: ScannedFile,
+    gitDirty: boolean | undefined,
+  ) => {
+    searchAccumulator.recordBytes(Buffer.byteLength(content, "utf-8"));
+    if (
+      !searchAccumulator.reuseByHash(
+        relPath,
+        hash,
+        scannedFile,
+        SEARCH_ANALYZER_VERSION,
+        gitDirty,
+      )
+    ) {
+      searchAccumulator.indexContent(
+        relPath,
+        content,
+        hash,
+        scannedFile,
+        SEARCH_ANALYZER_VERSION,
+        gitDirty,
+      );
+    }
+  };
 
   for (const scannedFile of scanned) {
     const relPath = scannedFile.path;
@@ -534,6 +605,27 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     const dirtyStateChanged =
       gitTrusted && oldSame !== undefined && oldSame.gitDirty !== gitDirty;
     const changedByGit = changedByCommittedGit || dirtyStateChanged;
+
+    // Resolve search postings from metadata cache first when safe, so
+    // unchanged files need no content read for either index.
+    const searchable = isSearchablePath(relPath);
+    let searchResolved = false;
+    if (searchable) {
+      const searchGitChanged = searchChangedByGit(relPath, gitDirty);
+      if (
+        searchAccumulator.canReuseMetadata(
+          relPath,
+          scannedFile,
+          SEARCH_ANALYZER_VERSION,
+          gitDirty,
+          searchGitChanged,
+          searchMetadataTrusted,
+        )
+      ) {
+        searchAccumulator.reuseMetadata(relPath, scannedFile, gitDirty);
+        searchResolved = true;
+      }
+    }
 
     // Trusted Git change detection forces verification for committed changes
     // and dirty-state transitions; otherwise a validated filesystem metadata
@@ -555,6 +647,27 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
       };
       stats.reusedFiles++;
       stats.metadataCacheHits++;
+      // Search index may be stale/missing while the structural cache is valid.
+      if (searchable && !searchResolved) {
+        if (scannedFile.size > maxAnalysisBytes) {
+          searchAccumulator.skipFile(relPath, "size", scannedFile.size);
+        } else {
+          const content = safeReadFile(root, relPath, observer);
+          if (content === null) {
+            searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+          } else if (content.includes("\0")) {
+            searchAccumulator.skipFile(relPath, "binary", scannedFile.size);
+          } else {
+            processSearchContent(
+              relPath,
+              content,
+              sha256(content),
+              scannedFile,
+              gitDirty,
+            );
+          }
+        }
+      }
       continue;
     }
     stats.metadataCacheMisses++;
@@ -565,7 +678,12 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     let content: string | null = null;
     if (tooLarge) {
       const hashed = safeHashFile(root, relPath, observer);
-      if (!hashed.ok) continue;
+      if (!hashed.ok) {
+        if (searchable && !searchResolved) {
+          searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+        }
+        continue;
+      }
       stats.filesRead++;
       stats.fingerprintReads++;
       stats.filesHashed++;
@@ -574,17 +692,35 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
       byteSize = hashed.size;
     } else {
       content = safeReadFile(root, relPath, observer);
-      if (content === null) continue;
+      if (content === null) {
+        if (searchable && !searchResolved) {
+          searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+        }
+        continue;
+      }
       stats.filesRead++;
       const contentBytes = Buffer.byteLength(content, "utf-8");
       stats.bytesRead += contentBytes;
-      if (content.includes("\0")) continue;
+      if (content.includes("\0")) {
+        if (searchable && !searchResolved) {
+          searchAccumulator.skipFile(relPath, "binary", scannedFile.size);
+        }
+        continue;
+      }
       if (posix.basename(relPath) === "package.json") {
         packageJsonContent.set(relPath, content);
       }
       hash = sha256(content);
       stats.filesHashed++;
       byteSize = contentBytes;
+    }
+
+    if (searchable && !searchResolved) {
+      if (tooLarge) {
+        searchAccumulator.skipFile(relPath, "size", scannedFile.size);
+      } else {
+        processSearchContent(relPath, content!, hash, scannedFile, gitDirty);
+      }
     }
 
     // Content-hash analysis reuse is safe only for the same path: analysis
@@ -629,6 +765,44 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
       models: analysis.models,
       test: isTestPath(relPath),
     };
+  }
+
+  // Search-only implementation text artifacts (SQL/JSON/YAML/TOML/etc.) use
+  // the same discovery, security, metadata, and Git rules as the code index.
+  for (const scannedFile of scanned) {
+    const relPath = scannedFile.path;
+    if (isIndexable(relPath)) continue;
+    if (!isSearchablePath(relPath)) continue;
+    if (searchAccumulator.hasProcessed(relPath)) continue;
+    const gitDirty = gitState.available ? gitWorkingTreePaths.has(relPath) : undefined;
+    const searchGitChanged = searchChangedByGit(relPath, gitDirty);
+    if (
+      searchAccumulator.canReuseMetadata(
+        relPath,
+        scannedFile,
+        SEARCH_ANALYZER_VERSION,
+        gitDirty,
+        searchGitChanged,
+        searchMetadataTrusted,
+      )
+    ) {
+      searchAccumulator.reuseMetadata(relPath, scannedFile, gitDirty);
+      continue;
+    }
+    if (scannedFile.size > maxAnalysisBytes) {
+      searchAccumulator.skipFile(relPath, "size", scannedFile.size);
+      continue;
+    }
+    const content = safeReadFile(root, relPath, observer);
+    if (content === null) {
+      searchAccumulator.skipFile(relPath, "unreadable", scannedFile.size);
+      continue;
+    }
+    if (content.includes("\0")) {
+      searchAccumulator.skipFile(relPath, "binary", scannedFile.size);
+      continue;
+    }
+    processSearchContent(relPath, content, sha256(content), scannedFile, gitDirty);
   }
 
   // Validate cached entries still match safe readable files (defensive).
@@ -852,6 +1026,14 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     (f) => !f.test && !NON_LANGUAGE_NAMES.has(f.language) && !isConfigPath(f.path),
   ).length;
 
+  const searchOutcome = searchAccumulator.finalize();
+  stats.search = {
+    ...searchOutcome.stats,
+    indexReads: searchIndexReads,
+    indexBytesRead: searchIndexBytesRead,
+    durationMs: Date.now() - searchStarted,
+  };
+
   stats.discoveredFiles = scanned.length;
   stats.files = Object.keys(files).length;
   stats.sourceFiles = sourceFiles;
@@ -887,11 +1069,27 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     stats,
   };
 
-  if (opts.write !== false && !writeIndex(root, index)) {
-    throw new Error(
-      "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",
-    );
+  return {
+    index,
+    searchIndex: searchOutcome.index,
+    searchChanged: searchOutcome.changed,
+  };
+}
+
+export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectIndex {
+  const built = buildIndexWithSearch(root, opts);
+  if (opts.write !== false) {
+    if (built.searchChanged && !writeSearchIndex(root, built.searchIndex)) {
+      throw new Error(
+        "Failed to persist Docgraph search index (.docgraph/search-index.json). Check repository write permissions.",
+      );
+    }
+    if (!writeIndex(root, built.index)) {
+      throw new Error(
+        "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",
+      );
+    }
   }
-  return index;
+  return built.index;
 }
 

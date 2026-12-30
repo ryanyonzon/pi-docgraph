@@ -1,6 +1,6 @@
 import { isSecretPath } from "./security.js";
 import { getGitChangedFiles, getGitDiffSince, type ChangedFile, type ChangeStatus } from "./git.js";
-import type { DocumentRecord, Manifest, ProjectIndex } from "./types.js";
+import type { DocumentRecord, Manifest, ProjectIndex, SearchIndexingStats } from "./types.js";
 
 export interface DocumentAttention {
   path: string;
@@ -57,6 +57,7 @@ export interface StatusReport {
     directoryEntriesRead: number;
     skippedAnalysisFiles: number;
     durationMs: number;
+    search: SearchIndexingStats;
   };
   needsAttention: DocumentAttention[];
 }
@@ -267,6 +268,7 @@ export function buildStatusReport(
       directoryEntriesRead: index.stats.directoryEntriesRead,
       skippedAnalysisFiles: index.stats.skippedAnalysisFiles,
       durationMs: index.stats.durationMs,
+      search: { ...index.stats.search },
     },
     needsAttention,
   };
@@ -293,6 +295,12 @@ export function formatStatusReport(report: StatusReport): string {
       ? `Index: ok (${report.index.files} files, ${report.index.symbols} symbols, ${report.index.routes} routes)`
       : "Index: not initialized (run docgraph_init)",
   );
+
+  if (report.initialized) {
+    lines.push(
+      `Search index: ${report.index.search.totalFiles} files, ${report.index.search.totalTerms} terms, ${report.index.search.filesSkipped} skipped`,
+    );
+  }
 
   if (report.needsAttention.length > 0) {
     lines.push("", "Needs attention:");
@@ -347,6 +355,12 @@ export function formatSyncReport(
     if (report.changedFiles.length > 30) {
       lines.push(`  ... ${report.changedFiles.length - 30} more`);
     }
+  }
+
+  if (report.initialized) {
+    lines.push(
+      `Search index: ${report.index.search.totalFiles} files, ${report.index.search.totalTerms} terms, ${report.index.search.filesSkipped} skipped`,
+    );
   }
 
   if (report.needsAttention.length > 0) {

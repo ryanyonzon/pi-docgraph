@@ -15,7 +15,7 @@ export const CONTEXT_TOOL = {
   name: "docgraph_context",
   label: "Docgraph Context",
   description:
-    "Retrieve relevant indexed project context for a task within a token budget. Deterministic; returns paths, symbols, docs, tests, and doc status.",
+    "Retrieve deterministic task context within a token budget: structural paths, symbols, docs, tests, plus lexical source-content line ranges when structural evidence is insufficient. No embeddings or LLM calls.",
   parameters: Type.Object({
     query: Type.String({ description: "Task question, module, file, symbol, route, or keyword" }),
     budget: Type.Optional(Type.Number({ description: "Estimated token budget" })),

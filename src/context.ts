@@ -1,43 +1,25 @@
 import { loadConfig, resolveBudget } from "./config.js";
 import { documentReasons } from "./health.js";
-import { readIndex } from "./indexer.js";
+import { buildIndexWithSearch, readIndex } from "./indexer.js";
 import { loadManifest } from "./documents.js";
 import { slugifyHeading } from "./markdown.js";
 import { gitChangedPathsForBoost } from "./context-git.js";
 import { estimateTokens } from "./tokens.js";
+import { readSearchIndex } from "./search-index.js";
+import { searchSourceIndex, type SourceFileMatch } from "./search-query.js";
+import { STOPWORDS, normalizeAlnum, tokenizeQuery } from "./search-text.js";
 import type {
   ContextMatch,
   ContextResult,
+  ContextSearchInfo,
+  ContextSourceMatch,
   DocumentRecord,
+  IndexedFile,
   ProjectIndex,
   VerificationState,
 } from "./types.js";
 
-const STOPWORDS = new Set([
-  "a", "an", "the", "and", "or", "but", "if", "then", "else", "for", "of", "to",
-  "in", "on", "at", "by", "with", "from", "as", "is", "are", "was", "were",
-  "be", "been", "being", "do", "does", "did", "how", "what", "where", "when",
-  "which", "who", "why", "this", "that", "these", "those", "it", "its", "we",
-  "you", "your", "i", "me", "my", "work", "works", "working", "use", "used",
-  "using", "can", "could", "should", "would", "will", "about", "into", "over",
-  "project", "codebase", "app", "application",
-]);
-
-export function tokenizeQuery(query: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const spaced = query
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/[_\-.]+/g, " ");
-  for (const raw of spaced.split(/[^a-zA-Z0-9]+/)) {
-    const term = raw.toLowerCase();
-    if (!term || term.length < 2 || STOPWORDS.has(term)) continue;
-    if (seen.has(term)) continue;
-    seen.add(term);
-    out.push(term);
-  }
-  return out;
-}
+export { tokenizeQuery };
 
 function pathTerms(path: string): string[] {
   const terms: string[] = [];
@@ -118,6 +100,102 @@ function scoreFile(
     .sort((a, b) => a.line - b.line);
 
   return { score, matchedSymbols: uniqueSymbols };
+}
+
+function entryMatchedTerms(entry: IndexedFile, terms: string[]): string[] {
+  const path = entry.path.toLowerCase();
+  const basenameNoExt = (path.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+  const baseWords = pathTerms(basenameNoExt);
+  const pathWords = pathTerms(path);
+  const segments = path.split("/");
+  const matched: string[] = [];
+
+  for (const term of terms) {
+    let hit = false;
+    if (basenameNoExt === term || baseWords.some((w) => wordMatches(w, term))) hit = true;
+    else if (segments.some((s) => wordMatches(s.replace(/\.[^.]+$/, ""), term))) hit = true;
+    else if (path.includes(term) || pathWords.some((w) => wordMatches(w, term))) hit = true;
+
+    if (!hit) {
+      hit = entry.symbols.some((symbol) => {
+        const sname = symbol.name.toLowerCase();
+        const sbase = sname.split(".").pop() ?? sname;
+        return (
+          sbase === term ||
+          sname === term ||
+          sname.includes(term) ||
+          pathTerms(symbol.name).some((w) => wordMatches(w, term))
+        );
+      });
+    }
+    if (!hit) hit = entry.exports.some((e) => includesTerm(e, term));
+    if (!hit) hit = entry.routes.some((r) => includesTerm(r.path, term) || r.method.toLowerCase() === term);
+    if (!hit) hit = entry.models.some((m) => includesTerm(m, term));
+    if (!hit) hit = entry.envVars.some((e) => includesTerm(e, term));
+    if (hit) matched.push(term);
+  }
+  return matched;
+}
+
+function isExactStructuralMatch(
+  query: string,
+  scored: Array<{ entry: IndexedFile }>,
+  index: ProjectIndex,
+): boolean {
+  const qAlnum = normalizeAlnum(query);
+  if (!qAlnum) return false;
+  for (const { entry } of scored) {
+    const base = (entry.path.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+    if (normalizeAlnum(base) === qAlnum || normalizeAlnum(entry.path) === qAlnum) {
+      return true;
+    }
+    for (const symbol of entry.symbols) {
+      const baseName = symbol.name.split(".").pop() ?? symbol.name;
+      if (normalizeAlnum(symbol.name) === qAlnum || normalizeAlnum(baseName) === qAlnum) {
+        return true;
+      }
+    }
+    if (entry.exports.some((e) => normalizeAlnum(e) === qAlnum)) return true;
+  }
+  for (const route of index.routes) {
+    if (
+      normalizeAlnum(`${route.method} ${route.path}`) === qAlnum ||
+      normalizeAlnum(route.path) === qAlnum
+    ) {
+      return true;
+    }
+  }
+  for (const model of index.models) {
+    if (normalizeAlnum(model.name) === qAlnum) return true;
+  }
+  for (const env of Object.keys(index.envVars)) {
+    if (normalizeAlnum(env) === qAlnum) return true;
+  }
+  return false;
+}
+
+function decideSourceSearch(
+  query: string,
+  terms: string[],
+  scored: Array<{ entry: IndexedFile; score: number }>,
+  index: ProjectIndex,
+): { run: boolean; reason: string } {
+  if (terms.length === 0) return { run: false, reason: "no query terms" };
+  if (isExactStructuralMatch(query, scored, index)) {
+    return { run: false, reason: "exact structural match" };
+  }
+  const nonTest = scored.filter((s) => !s.entry.test);
+  if (nonTest.length === 0) return { run: true, reason: "no structural matches" };
+  if (terms.length === 1) return { run: false, reason: "single-term structural match" };
+  let bestCoverage = 0;
+  for (const item of nonTest.slice(0, 20)) {
+    const coverage = entryMatchedTerms(item.entry, terms).length / terms.length;
+    if (coverage > bestCoverage) bestCoverage = coverage;
+  }
+  if (bestCoverage >= 0.75) {
+    return { run: false, reason: "structural term coverage sufficient" };
+  }
+  return { run: true, reason: "structural matches insufficient" };
 }
 
 interface RankedDoc {
@@ -219,6 +297,44 @@ function pickTopic(terms: string[], index: ProjectIndex, topFiles: string[]): st
   return (best?.[0] ?? terms[0] ?? "context").toUpperCase();
 }
 
+interface MatchRecord {
+  file: string;
+  entry: IndexedFile | null;
+  score: number;
+  symbols: Array<{ name: string; kind: string; line: number; file: string }>;
+  routes: ContextMatch["routes"];
+  envVars: string[];
+  models: ContextMatch["models"];
+  tests: string[];
+  docs: ContextMatch["docs"];
+  source?: ContextSourceMatch[];
+}
+
+function emptySearchInfo(terms: string[], reason: string): ContextSearchInfo {
+  return {
+    executed: false,
+    reason,
+    terms,
+    candidateFiles: 0,
+    matchedFiles: 0,
+    returnedFiles: 0,
+    returnedSnippets: 0,
+    indexRead: false,
+    indexBytesRead: 0,
+    recovered: false,
+    sourceReads: 0,
+    durationMs: 0,
+    empty: false,
+  };
+}
+
+function symbolLabel(symbol: { name: string; kind: string }): string {
+  if (symbol.kind === "function" || symbol.kind === "method") {
+    return `${symbol.name}()`;
+  }
+  return symbol.name;
+}
+
 export interface ContextOptions {
   query: string;
   budget?: number;
@@ -234,6 +350,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   }
   const manifest = loadManifest(root);
   const docs = Object.values(manifest?.documents ?? {});
+  const modelTerms = tokenizeQuery(query);
 
   if (!query) {
     const text = "Provide a query (module, file, symbol, route, or question).";
@@ -246,6 +363,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
       omitted: 0,
       matches: [],
       text,
+      search: emptySearchInfo(modelTerms, "empty query"),
     };
   }
 
@@ -253,7 +371,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   const queryNorm = query.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   const changed = gitChangedPathsForBoost(root);
 
-  const scoredFiles = Object.values(index.files)
+  const allScoredFiles = Object.values(index.files)
     .map((entry) => {
       const { score, matchedSymbols } = scoreFile(entry, terms, queryNorm, changed);
       return { entry, score, matchedSymbols };
@@ -261,37 +379,179 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     .filter((s) => s.score > 0)
     .sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path));
 
-  const topSources = scoredFiles.filter((s) => !s.entry.test).slice(0, 8);
-  const topSourcePaths = topSources.map((s) => s.entry.path);
-  const rankedDocs = scoreDocs(docs, terms, topSourcePaths, index, queryNorm).slice(0, 6);
+  const structuralTop = allScoredFiles.filter((s) => !s.entry.test).slice(0, 8);
+  const decision = decideSourceSearch(query, terms, allScoredFiles, index);
 
-  const matches: ContextMatch[] = topSources.map(({ entry, score, matchedSymbols }) => {
-    const relatedTests = index.tests
-      .filter((t) => t.target === entry.path || t.file.includes(entry.path.replace(/\.[^.]+$/, "")))
-      .map((t) => t.file);
-    const routes = index.routes.filter(
-      (r) =>
-        r.file === entry.path &&
-        (topSourcePaths.length === 0 ||
-          terms.some((t) => includesTerm(r.path, t) || r.method.toLowerCase() === t) ||
-          r.file === entry.path),
-    );
-    const models = index.models.filter(
-      (m) =>
-        m.file === entry.path ||
-        terms.some((t) => includesTerm(m.name, t)),
-    );
-    const envVars = Object.entries(index.envVars)
-      .filter(([name, files]) => {
-        if (!files.includes(entry.path)) return false;
-        return terms.length === 0 || terms.some((t) => includesTerm(name, t)) || files.includes(entry.path);
-      })
-      .map(([name]) => name);
+  let searchInfo = emptySearchInfo(terms, decision.reason);
+  let searchResults: SourceFileMatch[] = [];
+  let effectiveIndex = index;
 
-    return {
+  if (decision.run) {
+    const started = Date.now();
+    let indexRead = false;
+    let indexBytesRead = 0;
+    let recovered = false;
+    let searchIndex = readSearchIndex(root, {
+      config,
+      onRead(bytes) {
+        indexRead = true;
+        indexBytesRead += bytes;
+      },
+    });
+    if (!searchIndex) {
+      const rebuilt = buildIndexWithSearch(root, {
+        previous: index,
+        write: false,
+      });
+      searchIndex = rebuilt.searchIndex;
+      effectiveIndex = rebuilt.index;
+      recovered = true;
+    }
+    const result = searchSourceIndex(searchIndex, query, {
+      projectIndex: effectiveIndex,
+      changedPaths: changed,
+    });
+    searchResults = result.files;
+    searchInfo = {
+      executed: true,
+      reason: decision.reason,
+      terms: result.terms,
+      candidateFiles: result.candidateFiles,
+      matchedFiles: result.matchedFiles,
+      returnedFiles: result.returnedFiles,
+      returnedSnippets: result.returnedSnippets,
+      indexRead,
+      indexBytesRead,
+      recovered,
+      sourceReads: 0,
+      durationMs: Date.now() - started,
+      empty: result.empty,
+    };
+  }
+
+  // Start with structural matches, then merge lexical source-content matches.
+  const matchMap = new Map<
+    string,
+    {
+      file: string;
+      entry: IndexedFile | null;
+      score: number;
+      symbols: Array<{ name: string; kind: string; line: number; file: string }>;
+      source?: ContextSourceMatch[];
+    }
+  >();
+
+  for (const { entry, score, matchedSymbols } of structuralTop) {
+    matchMap.set(entry.path, {
       file: entry.path,
+      entry,
       score,
       symbols: matchedSymbols.map((s) => ({ ...s, file: entry.path })),
+    });
+  }
+
+  for (const result of searchResults) {
+    const snippets: ContextSourceMatch[] = result.snippets.map((snippet) => ({
+      startLine: snippet.startLine,
+      endLine: snippet.endLine,
+      matchType: "source-content",
+      ...(snippet.symbol ? { symbol: snippet.symbol } : {}),
+      reason: snippet.reason,
+      matchedTerms: snippet.matchedTerms,
+      exactPhrase: result.exactPhrase,
+      exactIdentifier: result.exactIdentifier,
+    }));
+    const existing = matchMap.get(result.file);
+    if (existing) {
+      existing.score += result.score;
+      existing.source = snippets;
+      for (const snippet of result.snippets) {
+        if (!snippet.symbol) continue;
+        const symbol = {
+          name: snippet.symbol.name,
+          kind: snippet.symbol.kind,
+          line: snippet.symbol.line,
+          file: result.file,
+        };
+        if (!existing.symbols.some((s) => s.name === symbol.name && s.line === symbol.line)) {
+          existing.symbols.push(symbol);
+        }
+      }
+    } else {
+      const entry = effectiveIndex.files[result.file] ?? null;
+      const symbols = result.snippets
+        .filter((s) => s.symbol)
+        .map((s) => ({
+          name: s.symbol!.name,
+          kind: s.symbol!.kind,
+          line: s.symbol!.line,
+          file: result.file,
+        }));
+      matchMap.set(result.file, {
+        file: result.file,
+        entry,
+        score: result.score,
+        symbols,
+        source: snippets,
+      });
+    }
+  }
+
+  const combined = [...matchMap.values()]
+    .sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+    .slice(0, 8);
+
+  const topSourcePaths = combined.map((m) => m.file);
+
+  const rankedDocs = scoreDocs(docs, terms, topSourcePaths, index, queryNorm).slice(0, 6);
+
+  // Build final match records with related tests/routes/models/env vars.
+  const matches: MatchRecord[] = combined.map((base) => {
+    const entry = base.entry;
+    const file = base.file;
+    const relatedTests = entry
+      ? index.tests
+          .filter(
+            (t) =>
+              t.target === entry.path ||
+              t.file.includes(entry.path.replace(/\.[^.]+$/, "")),
+          )
+          .map((t) => t.file)
+      : [];
+    const routes = entry
+      ? index.routes.filter(
+          (r) =>
+            r.file === entry.path &&
+            (topSourcePaths.length === 0 ||
+              terms.some((t) => includesTerm(r.path, t) || r.method.toLowerCase() === t) ||
+              r.file === entry.path),
+        )
+      : [];
+    const models = entry
+      ? index.models.filter(
+          (m) =>
+            m.file === entry.path ||
+            terms.some((t) => includesTerm(m.name, t)),
+        )
+      : [];
+    const envVars = entry
+      ? Object.entries(index.envVars)
+          .filter(([name, files]) => {
+            if (!files.includes(entry.path)) return false;
+            return (
+              terms.length === 0 ||
+              terms.some((t) => includesTerm(name, t)) ||
+              files.includes(entry.path)
+            );
+          })
+          .map(([name]) => name)
+      : [];
+
+    return {
+      file,
+      entry,
+      score: base.score,
+      symbols: base.symbols,
       routes: routes.map((r) => ({
         method: r.method,
         path: r.path,
@@ -299,9 +559,10 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
         ...(r.line ? { line: r.line } : {}),
       })),
       envVars,
-      models,
+      models: models.map((m) => ({ name: m.name, file: m.file })),
       tests: relatedTests,
       docs: [],
+      ...(base.source ? { source: base.source } : {}),
     };
   });
 
@@ -336,14 +597,19 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     .map(([name, files]) => ({ name, files }));
 
   const totalCandidates =
-    scoredFiles.length + rankedDocs.length + index.routes.length + index.models.length + Object.keys(index.envVars).length;
+    Math.max(allScoredFiles.length, matches.length) +
+    rankedDocs.length +
+    index.routes.length +
+    index.models.length +
+    Object.keys(index.envVars).length;
 
   const attachedTests = [...testFiles].sort().slice(0, 5);
 
-  // Render groups incrementally, trimming lowest-priority items to fit budget.
-  const files = [...topSources];
+  const sourceRecords = matches.filter((m) => m.source && m.source.length > 0);
+  const fileRecords = matches.filter((m) => !m.source || m.source.length === 0);
+
   const docItems = [...rankedDocs];
-  const symbolItems = matches.flatMap((m) =>
+  const symbolItems = fileRecords.flatMap((m) =>
     m.symbols.slice(0, 4).map((s) => `${s.name} — ${s.file}:${s.line}`),
   );
   const uniqueSymbols = [...new Set(symbolItems)].slice(0, 10);
@@ -360,7 +626,8 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   const topic = pickTopic(terms, index, topSourcePaths);
 
   const render = (state: {
-    files: typeof files;
+    files: MatchRecord[];
+    sources: MatchRecord[];
     docs: typeof docItems;
     symbols: string[];
     routes: string[];
@@ -370,17 +637,34 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   }): string => {
     const lines: string[] = [topic, ""];
     if (state.files.length > 0) {
-      const entryPoints = state.files.filter((f) =>
-        index.entryPoints.some((e) => e.path === f.entry.path),
+      const entryPoints = state.files.filter(
+        (f) => f.entry && index.entryPoints.some((e) => e.path === f.entry!.path),
       );
       if (entryPoints.length > 0) {
         lines.push("Entry points:");
-        for (const e of entryPoints) lines.push(`  ${e.entry.path}`);
+        for (const e of entryPoints) lines.push(`  ${e.file}`);
       }
       const others = state.files.filter((f) => !entryPoints.includes(f));
       if (others.length > 0) {
         lines.push(entryPoints.length > 0 ? "Files:" : "Relevant files:");
-        for (const f of others) lines.push(`  ${f.entry.path}`);
+        for (const f of others) lines.push(`  ${f.file}`);
+      }
+    }
+    if (state.sources.length > 0) {
+      lines.push("Relevant implementation:");
+      let indexNo = 1;
+      for (const match of state.sources) {
+        lines.push(`  ${indexNo++}. ${match.file}`);
+        for (const snippet of match.source ?? []) {
+          const range =
+            snippet.startLine === snippet.endLine
+              ? `${snippet.startLine}`
+              : `${snippet.startLine}-${snippet.endLine}`;
+          lines.push(`     Lines: ${range}`);
+          lines.push(`     Match: ${snippet.matchType}`);
+          if (snippet.symbol) lines.push(`     Symbol: ${symbolLabel(snippet.symbol)}`);
+          lines.push(`     Reason: ${snippet.reason}`);
+        }
       }
     }
     if (state.symbols.length > 0) {
@@ -416,8 +700,9 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     return lines.join("\n").trimEnd();
   };
 
-  let state = {
-    files,
+  const state = {
+    files: fileRecords,
+    sources: sourceRecords,
     docs: docItems,
     symbols: uniqueSymbols,
     routes: routeItems,
@@ -442,7 +727,7 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
   while (estimateTokens(text) > budget && totalItems() > 0) {
     let removed = false;
     for (const group of groupOrder) {
-      const arr = state[group];
+      const arr = state[group] as unknown[];
       if (arr.length > 0) {
         arr.pop();
         omitted++;
@@ -453,15 +738,25 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     }
     if (!removed) break;
   }
-  if (estimateTokens(text) > budget && state.files.length > 1) {
-    while (estimateTokens(text) > budget && state.files.length > 1) {
-      state.files.pop();
-      omitted++;
-      text = render(state);
-    }
+  while (estimateTokens(text) > budget && state.files.length > 1) {
+    state.files.pop();
+    omitted++;
+    text = render(state);
+  }
+  while (estimateTokens(text) > budget && state.sources.length > 1) {
+    state.sources.pop();
+    omitted++;
+    text = render(state);
   }
 
-  const extraOmitted = Math.max(0, totalCandidates - (state.files.length + state.docs.length));
+  if (searchInfo.executed && searchInfo.empty && matches.length > 0) {
+    text += "\n\nSource-content search found no sufficiently relevant lexical matches.";
+  }
+
+  const extraOmitted = Math.max(
+    0,
+    totalCandidates - (state.files.length + state.sources.length + state.docs.length),
+  );
   if (omitted > 0 || extraOmitted > 0 || estimateTokens(text) > budget) {
     const count = omitted + extraOmitted;
     const note = [
@@ -472,21 +767,43 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     text += note;
   }
 
-  if (matches.length === 0 && docItems.length === 0 && routes.length === 0 && models.length === 0 && envVars.length === 0 && attachedTests.length === 0) {
-    text = `No indexed matches for "${query}". Try a file, symbol, or module name; run docgraph_sync to refresh the index.`;
+  if (
+    matches.length === 0 &&
+    docItems.length === 0 &&
+    routes.length === 0 &&
+    models.length === 0 &&
+    envVars.length === 0 &&
+    attachedTests.length === 0
+  ) {
+    text = searchInfo.executed
+      ? `No indexed matches for "${query}". Source-content search found no sufficiently relevant lexical matches. Try a file, symbol, module, or distinctive implementation term; run docgraph_sync to refresh the index.`
+      : `No indexed matches for "${query}". Try a file, symbol, or module name; run docgraph_sync to refresh the index.`;
   }
 
-  const contextMatches = matches.filter((m) => state.files.some((f) => f.entry.path === m.file));
-  contextMatches.forEach((m) => {
-    m.docs = state.docs.map((d) => ({
-      path: d.path,
-      ...(d.heading ? { heading: d.heading } : {}),
-      ...(d.anchor ? { anchor: d.anchor } : {}),
-      state: d.state,
-      explicit: d.explicit,
-      ...(d.reasons[0] ? { reason: d.reasons[0] } : {}),
+  const activeFiles = new Set([
+    ...state.files.map((m) => m.file),
+    ...state.sources.map((m) => m.file),
+  ]);
+  const contextMatches: ContextMatch[] = matches
+    .filter((m) => activeFiles.has(m.file))
+    .map((m) => ({
+      file: m.file,
+      score: m.score,
+      symbols: m.symbols,
+      routes: m.routes,
+      envVars: m.envVars,
+      models: m.models,
+      tests: m.tests,
+      docs: state.docs.map((d) => ({
+        path: d.path,
+        ...(d.heading ? { heading: d.heading } : {}),
+        ...(d.anchor ? { anchor: d.anchor } : {}),
+        state: d.state,
+        explicit: d.explicit,
+        ...(d.reasons[0] ? { reason: d.reasons[0] } : {}),
+      })),
+      ...(m.source ? { source: m.source } : {}),
     }));
-  });
 
   return {
     query,
@@ -497,5 +814,6 @@ export function buildContext(root: string, opts: ContextOptions): ContextResult 
     omitted: omitted + extraOmitted,
     matches: contextMatches,
     text,
+    search: searchInfo,
   };
 }

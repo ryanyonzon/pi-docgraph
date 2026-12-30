@@ -1,6 +1,7 @@
 import { CONFIG_PATH, ensureConfig, loadConfig } from "./config.js";
 import { buildManifest, loadManifest, writeManifest } from "./documents.js";
-import { buildIndex, readIndex, writeIndex } from "./indexer.js";
+import { buildIndexWithSearch, readIndex, writeIndex } from "./indexer.js";
+import { writeSearchIndex } from "./search-index.js";
 import { scaffoldDocs, type ScaffoldResult } from "./scaffold.js";
 import { safeExists } from "./security.js";
 import type { Manifest, ProjectIndex } from "./types.js";
@@ -29,7 +30,12 @@ export function initService(root: string, opts: InitOptions = {}): InitResult {
   loadConfig(root);
 
   const oldIndex = opts.force ? null : readIndex(root);
-  let index = buildIndex(root, { previous: oldIndex, force: opts.force, write: false });
+  const built = buildIndexWithSearch(root, {
+    previous: oldIndex,
+    force: opts.force,
+    write: false,
+  });
+  const index = built.index;
 
   const scaffold: ScaffoldResult = scaffoldDocs(root, index, {
     projectName: opts.projectName,
@@ -40,6 +46,11 @@ export function initService(root: string, opts: InitOptions = {}): InitResult {
   const existingManifest = loadManifest(root);
   const manifest = buildManifest(root, index, existingManifest);
 
+  if (built.searchChanged && !writeSearchIndex(root, built.searchIndex)) {
+    throw new Error(
+      "Failed to persist Docgraph search index (.docgraph/search-index.json). Check repository write permissions.",
+    );
+  }
   if (!writeIndex(root, index)) {
     throw new Error(
       "Failed to persist Docgraph index (.docgraph/index.json). Check repository write permissions.",

@@ -1,3 +1,5 @@
+import { performance } from "node:perf_hooks";
+
 import { loadConfig, resolveBudget } from "./config.js";
 import { buildContext } from "./context.js";
 import { loadManifest } from "./documents.js";
@@ -59,13 +61,17 @@ export function benchmarkRepository(root: string, opts: BenchmarkOptions = {}) {
 
   const queries = opts.queries && opts.queries.length > 0 ? opts.queries : defaultQueries(index);
   const contextQueries = queries.map((query) => {
+    const started = performance.now();
     const result = buildContext(root, { query, budget });
+    const latencyMs = performance.now() - started;
     return {
       query,
       budget: result.budget,
       estimatedTokens: result.estimatedTokens,
       truncated: result.truncated,
       omitted: result.omitted,
+      latencyMs,
+      search: result.search,
     };
   });
   const contextTokens = contextQueries.reduce((n, q) => n + q.estimatedTokens, 0);
@@ -110,6 +116,7 @@ export function benchmarkRepository(root: string, opts: BenchmarkOptions = {}) {
       directoryEntriesRead: index.stats.directoryEntriesRead,
       skippedAnalysisFiles: index.stats.skippedAnalysisFiles,
       durationMs: index.stats.durationMs,
+      search: { ...index.stats.search },
     },
     toolOverhead: {
       estimatedTokens: toolOverheadTokens,

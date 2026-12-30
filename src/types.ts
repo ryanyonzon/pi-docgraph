@@ -1,7 +1,7 @@
 // ── Version constants ─────────────────────────────────────────────────
 
 export const SCHEMA_VERSION = 2;
-export const INDEX_VERSION = 4;
+export const INDEX_VERSION = 5;
 export const MANIFEST_VERSION = 2;
 export const CONFIG_VERSION = 1;
 export const METRICS_VERSION = 1;
@@ -122,6 +122,8 @@ export interface SymbolInfo {
   name: string;
   kind: SymbolKind;
   line: number;
+  /** Last line of the declaration when known (used for snippet ranges). */
+  endLine?: number;
   exported: boolean;
 }
 
@@ -229,6 +231,32 @@ export interface ProjectStack {
   configFiles: string[];
 }
 
+export interface SearchIndexingStats {
+  /** Searchable files discovered in the current scan. */
+  searchableFiles: number;
+  /** Files tokenized into search postings during this build. */
+  filesIndexed: number;
+  /** Files whose existing postings were reused (metadata or content hash). */
+  filesReused: number;
+  /** Previously indexed files removed from postings (deleted/renamed/excluded). */
+  filesRemoved: number;
+  /** Current files skipped from search analysis (e.g. oversized/binary). */
+  filesSkipped: number;
+  /** Source content bytes read or tokenized for search analysis. */
+  bytesProcessed: number;
+  /** Search metadata/content cache hits. */
+  cacheHits: number;
+  /** Search metadata/content cache misses. */
+  cacheMisses: number;
+  /** Reads of .docgraph/search-index.json. */
+  indexReads: number;
+  indexBytesRead: number;
+  /** Indexed searchable files and unique terms in the resulting index. */
+  totalFiles: number;
+  totalTerms: number;
+  durationMs: number;
+}
+
 export interface IndexingStats {
   /** Files discovered by the recursive repository scan (before indexability filters). */
   discoveredFiles: number;
@@ -275,6 +303,8 @@ export interface IndexingStats {
   directoryEntriesRead: number;
   skippedAnalysisFiles: number;
   durationMs: number;
+  /** Deterministic lexical source-content search indexing metrics. */
+  search: SearchIndexingStats;
 }
 
 export interface ProjectIndex {
@@ -326,6 +356,17 @@ export interface DocgraphToolDetails {
 
 // ── Context retrieval ─────────────────────────────────────────────────
 
+export interface ContextSourceMatch {
+  startLine: number;
+  endLine: number;
+  matchType: "source-content";
+  symbol?: { name: string; kind: string; line: number };
+  reason: string;
+  matchedTerms: string[];
+  exactPhrase: boolean;
+  exactIdentifier: boolean;
+}
+
 export interface ContextMatch {
   file: string;
   score: number;
@@ -342,6 +383,25 @@ export interface ContextMatch {
     reason?: string;
     explicit: boolean;
   }>;
+  /** Lexical source-content matches (line ranges, never source duplication). */
+  source?: ContextSourceMatch[];
+}
+
+export interface ContextSearchInfo {
+  executed: boolean;
+  reason: string;
+  terms: string[];
+  candidateFiles: number;
+  matchedFiles: number;
+  returnedFiles: number;
+  returnedSnippets: number;
+  indexRead: boolean;
+  indexBytesRead: number;
+  /** True when a missing/corrupt search index was rebuilt in memory for this query. */
+  recovered: boolean;
+  sourceReads: number;
+  durationMs: number;
+  empty: boolean;
 }
 
 export interface ContextResult {
@@ -353,4 +413,5 @@ export interface ContextResult {
   omitted: number;
   matches: ContextMatch[];
   text: string;
+  search: ContextSearchInfo;
 }

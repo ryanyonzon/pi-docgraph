@@ -111,7 +111,7 @@ function nextRouteFromPath(relPath: string, exportedNames: Set<string>): RouteIn
 
 export const typescriptAdapter: LanguageAdapter = {
   id: "typescript",
-  version: "1",
+  version: "2",
   extensions: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
   analyze(relPath: string, content: string): FileAnalysis {
     const sourceFile = ts.createSourceFile(
@@ -134,10 +134,18 @@ export const typescriptAdapter: LanguageAdapter = {
 
     const lineOf = (node: ts.Node) =>
       sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+    const endLineOf = (node: ts.Node) =>
+      sourceFile.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
 
     const addSymbol = (name: string, kind: SymbolInfo["kind"], node: ts.Node, exported: boolean) => {
       if (!name) return;
-      symbols.push({ name, kind, line: lineOf(node), exported });
+      symbols.push({
+        name,
+        kind,
+        line: lineOf(node),
+        endLine: endLineOf(node),
+        exported,
+      });
       if (exported) exportedNames.add(name);
     };
 
