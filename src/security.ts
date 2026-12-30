@@ -7,7 +7,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -70,9 +69,21 @@ function sameFileIdentity(
   );
 }
 
-/** O_NOFOLLOW is unavailable on some platforms; identity verification still applies. */
+/**
+ * O_NOFOLLOW is unavailable on some platforms; identity verification still
+ * applies. O_NOFOLLOW protects the final component only, so callers must also
+ * verify the opened identity against the re-resolved requested path.
+ */
 const READ_OPEN_FLAGS =
   fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+function closeDescriptorQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    /* best-effort close */
+  }
+}
 
 export interface FsObserver {
   /** Called before each lstat/stat/exists/realpath metadata operation. */
@@ -525,25 +536,179 @@ export function resolveAccessibleRepoPath(
   };
 }
 
+export interface OpenVerifiedRepoFileOptions extends ResolveAccessibleOptions {
+  /** Reject regular files larger than this many bytes before reading. */
+  maxBytes?: number;
+}
+
+export interface VerifiedRepoFile {
+  /** Read-only descriptor owned by the caller. The caller must close it. */
+  fd: number;
+  /** Path metadata validated before opening and revalidated afterward. */
+  path: AccessibleRepoPath;
+  /** Filesystem identity of the opened descriptor. */
+  identity: FileIdentity;
+  /** Size reported by fstat on the opened descriptor. */
+  size: bigint;
+}
+
+export type OpenVerifiedRepoFileResult =
+  | { ok: true; file: VerifiedRepoFile }
+  | { ok: false; reason: RepoPathFailureReason | "too-large" };
+
+/**
+ * Securely open a repository file and return a descriptor whose filesystem
+ * identity has been verified.
+ *
+ * Sequence: resolve/validate the requested path and root containment, capture
+ * the expected identity, open the canonical target read-only with O_NOFOLLOW
+ * where available, fstat the descriptor, re-resolve the original requested
+ * path, and require the opened descriptor and revalidated path to describe the
+ * same device/inode/type. The descriptor is transferred to the caller only on
+ * success; every failure path closes it before returning.
+ *
+ * Residual limitation: Node.js does not expose directory-descriptor-relative
+ * open/openat operations. O_NOFOLLOW protects only the final component, so
+ * parent-directory replacement between open and revalidation cannot be made
+ * atomically race-free with these APIs. Post-open identity and pathname
+ * revalidation detects replacement before any bytes are read and closes the
+ * descriptor instead of using the unexpected object.
+ */
+export function openVerifiedRepoFile(
+  root: string,
+  relPath: string,
+  opts: OpenVerifiedRepoFileOptions = {},
+  observer?: FsObserver,
+): OpenVerifiedRepoFileResult {
+  const resolveOpts: ResolveAccessibleOptions = {
+    requireFile: opts.requireFile ?? true,
+    rejectBinary: opts.rejectBinary,
+    rejectDirectorySymlinks: opts.rejectDirectorySymlinks,
+  };
+
+  const resolved = resolveAccessibleRepoPath(root, relPath, resolveOpts, observer);
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+
+  // Confirm the canonical repository root still exists and is a directory.
+  try {
+    observeStat(observer);
+    if (!statSync(resolved.path.root, { bigint: true }).isDirectory()) {
+      return { ok: false, reason: "outside-repository" };
+    }
+  } catch {
+    return { ok: false, reason: "outside-repository" };
+  }
+
+  const expectedIdentity = resolved.path.identity;
+  let fd: number | null = null;
+  try {
+    // Open the canonical target. O_NOFOLLOW blocks a final-component symlink
+    // swap at the opened path; internal file symlinks were already resolved.
+    fd = openSync(resolved.path.canonicalFullPath, READ_OPEN_FLAGS);
+    observeStat(observer);
+    const stat = fstatSync(fd, { bigint: true });
+    const openedIdentity = identityFromStat(stat);
+    if (
+      openedIdentity === null ||
+      openedIdentity.type !== expectedIdentity.type ||
+      (resolveOpts.requireFile === true && openedIdentity.type !== "file")
+    ) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: "not-a-file" };
+    }
+
+    // Revalidate the original requested path after opening so final symlink
+    // replacement or intermediate-directory redirection is detected first.
+    const current = resolveAccessibleRepoPath(root, relPath, resolveOpts, observer);
+    if (!current.ok) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: current.reason };
+    }
+    if (
+      current.path.canonicalFullPath !== resolved.path.canonicalFullPath ||
+      current.path.canonicalPath !== resolved.path.canonicalPath
+    ) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: "missing" };
+    }
+
+    observeStat(observer);
+    const currentStat = lstatSync(current.path.canonicalFullPath, { bigint: true });
+    const currentIdentity = identityFromStat(currentStat);
+    if (!sameFileIdentity(openedIdentity, currentIdentity)) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: "missing" };
+    }
+    if (!sameFileIdentity(openedIdentity, expectedIdentity)) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: "missing" };
+    }
+    if (!sameFileIdentity(current.path.identity, openedIdentity)) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: "missing" };
+    }
+
+    if (opts.maxBytes !== undefined && stat.size > BigInt(opts.maxBytes)) {
+      closeDescriptorQuietly(fd);
+      fd = null;
+      return { ok: false, reason: "too-large" };
+    }
+
+    const verifiedFd = fd;
+    fd = null; // Ownership transfers to the caller.
+    return {
+      ok: true,
+      file: {
+        fd: verifiedFd,
+        path: resolved.path,
+        identity: openedIdentity,
+        size: stat.size,
+      },
+    };
+  } catch {
+    if (fd !== null) closeDescriptorQuietly(fd);
+    return { ok: false, reason: "missing" };
+  }
+}
+
 export function safeReadFile(
   root: string,
   relPath: string,
   observer?: FsObserver,
 ): string | null {
+  const opened = openVerifiedRepoFile(
+    root,
+    relPath,
+    {
+      requireFile: true,
+      rejectBinary: true,
+    },
+    observer,
+  );
+  if (!opened.ok) return null;
+
+  const fd = opened.file.fd;
   try {
-    const resolved = resolveAccessibleRepoPath(
-      root,
-      relPath,
-      {
-        requireFile: true,
-        rejectBinary: true,
-      },
-      observer,
-    );
-    if (!resolved.ok) return null;
-    return readFileSync(resolved.path.canonicalFullPath, "utf-8");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead <= 0) break;
+      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+    return Buffer.concat(chunks, total).toString("utf-8");
   } catch {
     return null;
+  } finally {
+    closeDescriptorQuietly(fd);
   }
 }
 
@@ -553,7 +718,7 @@ export type SafeBoundedReadResult =
 
 /**
  * Resolve a readable regular file and read it only when it fits within
- * maxBytes. The opened file handle is checked before reading, and the read
+ * maxBytes. The verified descriptor is checked before reading, and the read
  * loop remains bounded by maxBytes + 1 so a file that grows after the metadata
  * check cannot cause an unbounded read. Never reads oversized contents.
  */
@@ -563,61 +728,20 @@ export function safeReadFileBounded(
   maxBytes: number,
   observer?: FsObserver,
 ): SafeBoundedReadResult {
-  const resolved = resolveAccessibleRepoPath(
+  const opened = openVerifiedRepoFile(
     root,
     relPath,
     {
       requireFile: true,
       rejectBinary: true,
+      maxBytes,
     },
     observer,
   );
-  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+  if (!opened.ok) return { ok: false, reason: opened.reason };
 
-  const expectedIdentity = resolved.path.identity;
-  let fd: number | null = null;
+  const fd = opened.file.fd;
   try {
-    // Open the canonical target with O_NOFOLLOW where available so a
-    // final-component symlink swap cannot redirect the open.
-    fd = openSync(resolved.path.canonicalFullPath, READ_OPEN_FLAGS);
-    observeStat(observer);
-    const stat = fstatSync(fd, { bigint: true });
-    const openedIdentity = identityFromStat(stat);
-    if (openedIdentity === null || openedIdentity.type !== "file") {
-      return { ok: false, reason: "not-a-file" };
-    }
-
-    // Revalidate the requested path after opening so intermediate-directory
-    // replacement or redirection is detected before reading.
-    const current = resolveAccessibleRepoPath(
-      root,
-      relPath,
-      {
-        requireFile: true,
-        rejectBinary: true,
-      },
-      observer,
-    );
-    if (!current.ok) return { ok: false, reason: current.reason };
-    if (
-      current.path.canonicalFullPath !== resolved.path.canonicalFullPath ||
-      current.path.canonicalPath !== resolved.path.canonicalPath
-    ) {
-      return { ok: false, reason: "missing" };
-    }
-
-    observeStat(observer);
-    const currentStat = lstatSync(current.path.canonicalFullPath, { bigint: true });
-    const currentIdentity = identityFromStat(currentStat);
-    if (!sameFileIdentity(openedIdentity, currentIdentity)) {
-      return { ok: false, reason: "missing" };
-    }
-    if (!sameFileIdentity(openedIdentity, expectedIdentity)) {
-      return { ok: false, reason: "missing" };
-    }
-
-    if (stat.size > BigInt(maxBytes)) return { ok: false, reason: "too-large" };
-
     const chunkSize = Math.max(1, Math.min(64 * 1024, maxBytes + 1));
     const buffer = Buffer.allocUnsafe(chunkSize);
     const chunks: Buffer[] = [];
@@ -646,13 +770,7 @@ export function safeReadFileBounded(
   } catch {
     return { ok: false, reason: "missing" };
   } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* best-effort close */
-      }
-    }
+    closeDescriptorQuietly(fd);
   }
 }
 
@@ -661,16 +779,18 @@ export type SafeHashResult =
   | { ok: false; reason: RepoPathFailureReason };
 
 /**
- * Stream a SHA-256 fingerprint through the same containment, symlink, secret,
- * and binary checks as safeReadFile, without loading large files into memory.
- * NUL bytes are treated as binary content even for otherwise text extensions.
+ * Stream a SHA-256 fingerprint through the same shared verified-file
+ * containment, symlink, secret, and binary checks as safeReadFile, without
+ * loading large files into memory. NUL bytes are treated as binary content
+ * even for otherwise text extensions. Hashing reads only from the verified
+ * descriptor and never reopens the pathname.
  */
 export function safeHashFile(
   root: string,
   relPath: string,
   observer?: FsObserver,
 ): SafeHashResult {
-  const resolved = resolveAccessibleRepoPath(
+  const opened = openVerifiedRepoFile(
     root,
     relPath,
     {
@@ -679,11 +799,15 @@ export function safeHashFile(
     },
     observer,
   );
-  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+  if (!opened.ok) {
+    return {
+      ok: false,
+      reason: opened.reason === "too-large" ? "missing" : opened.reason,
+    };
+  }
 
-  let fd: number | null = null;
+  const fd = opened.file.fd;
   try {
-    fd = openSync(resolved.path.canonicalFullPath, "r");
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(64 * 1024);
     let size = 0;
@@ -699,13 +823,7 @@ export function safeHashFile(
   } catch {
     return { ok: false, reason: "missing" };
   } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* best-effort close */
-      }
-    }
+    closeDescriptorQuietly(fd);
   }
 }
 
