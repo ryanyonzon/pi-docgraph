@@ -41,6 +41,7 @@
     "test": "tsx --test \"test/**/*.test.ts\"",
     "test:types": "tsc -p tsconfig.test.json",
     "benchmark": "tsx src/benchmark-cli.ts",
+    "benchmark:index": "tsx src/index-benchmark-cli.ts",
     "prepublishOnly": "npm run build"
   },
   "bin": {

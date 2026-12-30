@@ -15,6 +15,11 @@ export interface LanguageAdapter {
   /** Bump when analysis behavior changes to invalidate cached AST results. */
   version?: string;
   extensions: string[];
+  /**
+   * Analyzer output may depend on `relPath` (extension, directory, routes,
+   * model classification) in addition to `content`. Callers cache results by
+   * source path and do not reuse them across paths by content hash alone.
+   */
   analyze(relPath: string, content: string): FileAnalysis;
 }
 

@@ -26,6 +26,7 @@
 - Type-check tests: `npm run test:types` — `tsc -p tsconfig.test.json`
 - Watch: `npm run dev`
 - Retrieval overhead estimate: `npm run benchmark`
+- Indexing benchmark (synthetic fixtures, repeated measurements): `npm run benchmark:index`
 
 ## Docgraph Usage
 

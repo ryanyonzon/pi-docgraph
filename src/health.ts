@@ -27,17 +27,34 @@ export interface StatusReport {
   brokenLinks: number;
   changedFiles: ChangedFile[];
   index: {
+    discoveredFiles: number;
     files: number;
     sourceFiles: number;
     testFiles: number;
     symbols: number;
     routes: number;
     parsedFiles: number;
+    astParses: number;
     reusedFiles: number;
     filesRead: number;
+    bytesRead: number;
+    fingerprintReads: number;
     filesHashed: number;
     metadataCacheHits: number;
     metadataCacheMisses: number;
+    packageMetadataReads: number;
+    packageMetadataCacheHits: number;
+    packageMetadataCacheMisses: number;
+    workspaceConfigReads: number;
+    workspaceConfigCacheHits: number;
+    workspaceConfigCacheMisses: number;
+    configReads: number;
+    configCacheHits: number;
+    configCacheMisses: number;
+    indexCacheReads: number;
+    ancillaryContentReads: number;
+    filesystemStatOperations: number;
+    directoryEntriesRead: number;
     skippedAnalysisFiles: number;
     durationMs: number;
   };
@@ -220,17 +237,34 @@ export function buildStatusReport(
     brokenLinks,
     changedFiles,
     index: {
+      discoveredFiles: index.stats.discoveredFiles,
       files: index.stats.files,
       sourceFiles: index.stats.sourceFiles,
       testFiles: index.stats.testFiles,
       symbols: index.stats.symbols,
       routes: index.routes.length,
       parsedFiles: index.stats.parsedFiles,
+      astParses: index.stats.astParses,
       reusedFiles: index.stats.reusedFiles,
       filesRead: index.stats.filesRead,
+      bytesRead: index.stats.bytesRead,
+      fingerprintReads: index.stats.fingerprintReads,
       filesHashed: index.stats.filesHashed,
       metadataCacheHits: index.stats.metadataCacheHits,
       metadataCacheMisses: index.stats.metadataCacheMisses,
+      packageMetadataReads: index.stats.packageMetadataReads,
+      packageMetadataCacheHits: index.stats.packageMetadataCacheHits,
+      packageMetadataCacheMisses: index.stats.packageMetadataCacheMisses,
+      workspaceConfigReads: index.stats.workspaceConfigReads,
+      workspaceConfigCacheHits: index.stats.workspaceConfigCacheHits,
+      workspaceConfigCacheMisses: index.stats.workspaceConfigCacheMisses,
+      configReads: index.stats.configReads,
+      configCacheHits: index.stats.configCacheHits,
+      configCacheMisses: index.stats.configCacheMisses,
+      indexCacheReads: index.stats.indexCacheReads,
+      ancillaryContentReads: index.stats.ancillaryContentReads,
+      filesystemStatOperations: index.stats.filesystemStatOperations,
+      directoryEntriesRead: index.stats.directoryEntriesRead,
       skippedAnalysisFiles: index.stats.skippedAnalysisFiles,
       durationMs: index.stats.durationMs,
     },

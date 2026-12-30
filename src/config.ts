@@ -1,7 +1,14 @@
 import { existsSync } from "node:fs";
-import type { DocgraphConfig } from "./types.js";
+import type { CachedConfigFile, DocgraphConfig } from "./types.js";
 import { CONFIG_VERSION } from "./types.js";
-import { resolveRepoPath, safeReadFile, writeGenerated } from "./security.js";
+import {
+  resolveRepoPath,
+  safeReadFile,
+  safeStatFile,
+  writeGenerated,
+  type FsObserver,
+} from "./security.js";
+import { sameFileMetadata, sha256 } from "./utils.js";
 
 export const CONFIG_PATH = ".docgraph/config.json";
 export const INDEX_PATH = ".docgraph/index.json";
@@ -35,10 +42,8 @@ function positiveInt(value: unknown, fallback: number): number {
     : fallback;
 }
 
-export function loadConfig(root: string): DocgraphConfig {
+function parseConfig(raw: string): DocgraphConfig {
   try {
-    const raw = safeReadFile(root, CONFIG_PATH);
-    if (raw === null) return cloneDefaultConfig();
     const parsed = JSON.parse(raw) as Partial<DocgraphConfig>;
     const defaultBudget = positiveInt(
       parsed.context?.defaultBudget,
@@ -67,6 +72,92 @@ export function loadConfig(root: string): DocgraphConfig {
   } catch {
     return cloneDefaultConfig();
   }
+}
+
+function cloneConfig(config: DocgraphConfig): DocgraphConfig {
+  return {
+    version: config.version,
+    context: { ...config.context },
+    exclude: [...config.exclude],
+    indexing: { ...config.indexing },
+  };
+}
+
+export function loadConfig(root: string, observer?: FsObserver): DocgraphConfig {
+  try {
+    const raw = safeReadFile(root, CONFIG_PATH, observer);
+    if (raw === null) return cloneDefaultConfig();
+    return parseConfig(raw);
+  } catch {
+    return cloneDefaultConfig();
+  }
+}
+
+export interface ConfigIndexLoadResult {
+  config: DocgraphConfig;
+  cache: CachedConfigFile | null;
+  cacheHit: boolean;
+  cacheMiss: boolean;
+  read: boolean;
+  bytesRead: number;
+}
+
+/** Load config for indexing, reusing a hash/metadata-validated parsed cache. */
+export function loadConfigForIndex(
+  root: string,
+  cached: CachedConfigFile | null,
+  observer?: FsObserver,
+): ConfigIndexLoadResult {
+  const stat = safeStatFile(root, CONFIG_PATH, observer);
+  if (!stat.ok) {
+    return {
+      config: cloneDefaultConfig(),
+      cache: null,
+      cacheHit: false,
+      cacheMiss: cached !== null,
+      read: false,
+      bytesRead: 0,
+    };
+  }
+  if (
+    cached &&
+    cached.path === CONFIG_PATH &&
+    sameFileMetadata(cached.metadata, stat.metadata)
+  ) {
+    return {
+      config: cloneConfig(cached.config),
+      cache: cached,
+      cacheHit: true,
+      cacheMiss: false,
+      read: false,
+      bytesRead: 0,
+    };
+  }
+  const raw = safeReadFile(root, CONFIG_PATH, observer);
+  if (raw === null) {
+    return {
+      config: cloneDefaultConfig(),
+      cache: null,
+      cacheHit: false,
+      cacheMiss: true,
+      read: false,
+      bytesRead: 0,
+    };
+  }
+  const config = parseConfig(raw);
+  return {
+    config,
+    cache: {
+      path: CONFIG_PATH,
+      hash: sha256(raw),
+      metadata: stat.metadata,
+      config,
+    },
+    cacheHit: false,
+    cacheMiss: true,
+    read: true,
+    bytesRead: Buffer.byteLength(raw),
+  };
 }
 
 /** Write the default config only if it does not already exist. */

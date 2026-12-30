@@ -7,6 +7,11 @@ const adapters: LanguageAdapter[] = [typescriptAdapter];
 /** Bump when the analysis/extraction format changes for all adapters. */
 export const INDEX_ANALYSIS_VERSION = 1;
 
+/**
+ * Analysis is cached per source path: adapters receive `relPath` and may derive
+ * path-, extension-, directory-, or configuration-dependent metadata. Cached
+ * analysis must not be reused across different paths solely by content hash.
+ */
 export function analyzerVersionForPath(relPath: string): string {
   const adapter = getLanguageAdapter(relPath);
   const implementation = adapter

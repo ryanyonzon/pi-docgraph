@@ -1,7 +1,7 @@
 // ── Version constants ─────────────────────────────────────────────────
 
 export const SCHEMA_VERSION = 2;
-export const INDEX_VERSION = 3;
+export const INDEX_VERSION = 4;
 export const MANIFEST_VERSION = 2;
 export const CONFIG_VERSION = 1;
 export const METRICS_VERSION = 1;
@@ -142,7 +142,11 @@ export interface IndexedFile {
   ctimeNs?: string;
   ino?: string;
   dev?: string;
-  /** Adapter/schema analysis version used to invalidate cached AST results. */
+  /**
+   * Adapter/schema analysis version used to invalidate cached AST results.
+   * Analysis entries are scoped to their source path: adapters may derive
+   * path-, extension-, or directory-dependent metadata from `path`.
+   */
   analyzerVersion?: string;
   /** Whether this tracked file was dirty relative to HEAD at indexing time. */
   gitDirty?: boolean;
@@ -153,6 +157,65 @@ export interface IndexedFile {
   envVars: string[];
   models: string[];
   test: boolean;
+}
+
+export interface CachedFileMetadata {
+  size: number;
+  mtimeNs: string;
+  ctimeNs: string;
+  ino: string;
+  dev: string;
+}
+
+export interface PackageJsonMetadata {
+  name?: string;
+  version?: string;
+  description?: string;
+  main?: string;
+  module?: string;
+  bin?: string | Record<string, string>;
+  scripts?: Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  workspaces?: string[] | { packages?: string[] };
+  engines?: { node?: string };
+}
+
+export interface CachedPackageMetadata {
+  hash: string;
+  metadata: PackageJsonMetadata | null;
+}
+
+export interface CachedWorkspaceConfig {
+  path: string;
+  hash: string;
+  metadata: CachedFileMetadata;
+  globs: string[];
+  gitDirty?: boolean;
+}
+
+export interface CachedIgnoreFile {
+  path: string;
+  hash: string;
+  metadata: CachedFileMetadata;
+  lines: string[];
+}
+
+export interface CachedConfigFile {
+  path: string;
+  hash: string;
+  metadata: CachedFileMetadata;
+  config: DocgraphConfig;
+}
+
+export interface IndexMetadataCache {
+  version: number;
+  packages: Record<string, CachedPackageMetadata>;
+  workspaceConfig: CachedWorkspaceConfig | null;
+  ignoreFile: CachedIgnoreFile | null;
+  configFile: CachedConfigFile | null;
 }
 
 export interface ProjectStack {
@@ -166,6 +229,54 @@ export interface ProjectStack {
   configFiles: string[];
 }
 
+export interface IndexingStats {
+  /** Files discovered by the recursive repository scan (before indexability filters). */
+  discoveredFiles: number;
+  /** Files included in the searchable code/config index. */
+  files: number;
+  sourceFiles: number;
+  testFiles: number;
+  symbols: number;
+  /** Files run through the language analysis pipeline (including file-level). */
+  parsedFiles: number;
+  /** Files analyzed by a language adapter (actual AST parse attempts). */
+  astParses: number;
+  reusedFiles: number;
+  /** Primary indexed-file content reads (includes streamed fingerprints). */
+  filesRead: number;
+  /** Primary indexed-file bytes read (content or streamed fingerprint). */
+  bytesRead: number;
+  /** Streaming fingerprint reads of files above `maxAnalysisBytes`. */
+  fingerprintReads: number;
+  filesHashed: number;
+  /** Per-file filesystem/Git metadata cache hits (same-path reuse). */
+  metadataCacheHits: number;
+  metadataCacheMisses: number;
+  /** Additional package.json reads outside the primary indexed-file pass. */
+  packageMetadataReads: number;
+  packageMetadataCacheHits: number;
+  packageMetadataCacheMisses: number;
+  workspaceConfigReads: number;
+  workspaceConfigCacheHits: number;
+  workspaceConfigCacheMisses: number;
+  /** Content reads of .docgraph/config.json and .gitignore. */
+  configReads: number;
+  configCacheHits: number;
+  configCacheMisses: number;
+  /** Previous .docgraph/index.json cache reads. */
+  indexCacheReads: number;
+  indexCacheBytesRead: number;
+  /** Non-primary content reads (package, workspace, and project config). */
+  ancillaryContentReads: number;
+  ancillaryBytesRead: number;
+  /** lstat/stat/exists/realpath metadata operations during indexing. */
+  filesystemStatOperations: number;
+  /** Total directory entries yielded by recursive discovery scans. */
+  directoryEntriesRead: number;
+  skippedAnalysisFiles: number;
+  durationMs: number;
+}
+
 export interface ProjectIndex {
   version: number;
   generatedAt: string;
@@ -173,6 +284,8 @@ export interface ProjectIndex {
   gitRevision: string | null;
   /** Hash of index-affecting configuration (exclusions and analysis limits). */
   configHash: string;
+  /** Cached parsed package/workspace/config metadata validated by content hash. */
+  metadataCache: IndexMetadataCache;
   project: {
     name: string | null;
     version: string | null;
@@ -192,20 +305,7 @@ export interface ProjectIndex {
   envVars: Record<string, string[]>;
   models: Array<{ name: string; file: string }>;
   tests: Array<{ file: string; target: string | null }>;
-  stats: {
-    files: number;
-    sourceFiles: number;
-    testFiles: number;
-    symbols: number;
-    parsedFiles: number;
-    reusedFiles: number;
-    filesRead: number;
-    filesHashed: number;
-    metadataCacheHits: number;
-    metadataCacheMisses: number;
-    skippedAnalysisFiles: number;
-    durationMs: number;
-  };
+  stats: IndexingStats;
 }
 
 // ── Tool plumbing ─────────────────────────────────────────────────────

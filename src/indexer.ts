@@ -1,19 +1,42 @@
-import { createHash } from "node:crypto";
 import { basename, posix } from "node:path";
 
-import { INDEX_PATH, loadConfig } from "./config.js";
+import { INDEX_PATH, loadConfigForIndex } from "./config.js";
 import { getGitChangeSet } from "./git.js";
-import { scanRepoFiles, type ScannedFile } from "./scan.js";
-import { safeExists, safeHashFile, safeReadFile, writeGenerated } from "./security.js";
-import { analyzeFile, analyzerVersionForPath, languageForPath } from "./languages/index.js";
+import { scanRepoFilesDetailed, type ScannedFile } from "./scan.js";
+import {
+  safeExists,
+  safeHashFile,
+  safeReadFile,
+  safeStatFile,
+  writeGenerated,
+  type FsObserver,
+} from "./security.js";
+import {
+  analyzeFile,
+  analyzerVersionForPath,
+  getLanguageAdapter,
+  languageForPath,
+} from "./languages/index.js";
 import type {
+  CachedPackageMetadata,
+  CachedWorkspaceConfig,
+  DocgraphConfig,
+  IndexMetadataCache,
   IndexedFile,
+  IndexingStats,
+  PackageJsonMetadata,
   ProjectIndex,
   ProjectStack,
   RouteInfo,
   SymbolInfo,
 } from "./types.js";
 import { INDEX_VERSION } from "./types.js";
+import { sameFileMetadata, sha256 } from "./utils.js";
+
+export { sha256 };
+
+/** Bump when cached package/workspace/config parsing behavior changes. */
+const METADATA_CACHE_VERSION = 1;
 
 const CODE_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -56,10 +79,6 @@ const FRAMEWORK_MAP: Array<[RegExp, string]> = [
 const CONFIG_FILE_RE =
   /(^|\/)(package\.json|tsconfig[^/]*\.json|jsconfig\.json|[^/]*\.config\.(ts|js|mjs|cjs|json)|\.eslintrc[^/]*|pyproject\.toml|Cargo\.toml|go\.mod|Dockerfile|docker-compose[^/]*|Makefile|prisma\/schema\.prisma)$/i;
 
-export function sha256(content: string | Buffer): string {
-  return createHash("sha256").update(content).digest("hex");
-}
-
 function isConfigPath(relPath: string): boolean {
   return CONFIG_FILE_RE.test(relPath);
 }
@@ -81,21 +100,7 @@ export function isTestPath(relPath: string): boolean {
   );
 }
 
-interface PackageJson {
-  name?: string;
-  version?: string;
-  description?: string;
-  main?: string;
-  module?: string;
-  bin?: string | Record<string, string>;
-  scripts?: Record<string, string>;
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  peerDependencies?: Record<string, string>;
-  optionalDependencies?: Record<string, string>;
-  workspaces?: string[] | { packages?: string[] };
-  engines?: { node?: string };
-}
+type PackageJson = PackageJsonMetadata;
 
 function parseJson(text: string | null): PackageJson | null {
   if (text === null) return null;
@@ -106,50 +111,82 @@ function parseJson(text: string | null): PackageJson | null {
   }
 }
 
-function readPackageJsonAt(root: string, relPath: string): PackageJson | null {
-  return parseJson(safeReadFile(root, relPath));
+function sanitizePackageJson(parsed: PackageJson): PackageJson {
+  const out: PackageJson = {};
+  const keys: Array<keyof PackageJson> = [
+    "name",
+    "version",
+    "description",
+    "main",
+    "module",
+    "bin",
+    "scripts",
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+    "workspaces",
+    "engines",
+  ];
+  for (const key of keys) {
+    if (parsed[key] !== undefined) {
+      (out as Record<string, unknown>)[key] = parsed[key];
+    }
+  }
+  return out;
 }
 
-function detectPackageManager(root: string): string | null {
-  if (safeExists(root, "pnpm-lock.yaml")) return "pnpm";
-  if (safeExists(root, "yarn.lock")) return "yarn";
-  if (safeExists(root, "bun.lock") || safeExists(root, "bun.lockb")) return "bun";
-  if (safeExists(root, "package-lock.json")) return "npm";
-  if (safeExists(root, "package.json")) return "npm";
-  if (safeExists(root, "pyproject.toml") || safeExists(root, "requirements.txt")) return "pip";
-  if (safeExists(root, "Cargo.toml")) return "cargo";
-  if (safeExists(root, "go.mod")) return "go";
+function parsePackageJson(text: string | null): PackageJson | null {
+  const parsed = parseJson(text);
+  return parsed ? sanitizePackageJson(parsed) : null;
+}
+
+function detectPackageManager(root: string, observer?: FsObserver): string | null {
+  if (safeExists(root, "pnpm-lock.yaml", observer)) return "pnpm";
+  if (safeExists(root, "yarn.lock", observer)) return "yarn";
+  if (safeExists(root, "bun.lock", observer) || safeExists(root, "bun.lockb", observer)) return "bun";
+  if (safeExists(root, "package-lock.json", observer)) return "npm";
+  if (safeExists(root, "package.json", observer)) return "npm";
+  if (safeExists(root, "pyproject.toml", observer) || safeExists(root, "requirements.txt", observer)) return "pip";
+  if (safeExists(root, "Cargo.toml", observer)) return "cargo";
+  if (safeExists(root, "go.mod", observer)) return "go";
   return null;
 }
 
-function detectRuntime(root: string, rootPkg: PackageJson | null, languages: string[]): string | null {
+function detectRuntime(
+  root: string,
+  rootPkg: PackageJson | null,
+  languages: string[],
+  observer?: FsObserver,
+): string | null {
   if (rootPkg?.engines?.node) return `node ${rootPkg.engines.node}`;
   if (languages.includes("Python")) return "python";
   if (languages.includes("Go")) return "go";
   if (languages.includes("Rust")) return "rust";
   if (languages.includes("TypeScript") || languages.includes("JavaScript")) return "node";
-  if (safeExists(root, "go.mod")) return "go";
-  if (safeExists(root, "Cargo.toml")) return "rust";
-  if (safeExists(root, "pyproject.toml")) return "python";
+  if (safeExists(root, "go.mod", observer)) return "go";
+  if (safeExists(root, "Cargo.toml", observer)) return "rust";
+  if (safeExists(root, "pyproject.toml", observer)) return "python";
   return null;
 }
 
-function workspaceGlobs(rootPkg: PackageJson | null, root: string): string[] {
-  let globs: string[] = [];
-  if (Array.isArray(rootPkg?.workspaces)) globs = rootPkg.workspaces.filter((w) => typeof w === "string");
-  else if (Array.isArray(rootPkg?.workspaces?.packages)) globs = rootPkg.workspaces.packages.filter((w) => typeof w === "string");
-  if (globs.length === 0 && safeExists(root, "pnpm-workspace.yaml")) {
-    const raw = safeReadFile(root, "pnpm-workspace.yaml");
-    if (raw) {
-      globs = raw
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l.startsWith("-"))
-        .map((l) => l.replace(/^-\s*/, "").replace(/^['"]|['"]$/g, "").trim())
-        .filter(Boolean);
-    }
+function packageWorkspaceGlobs(rootPkg: PackageJson | null): string[] {
+  if (Array.isArray(rootPkg?.workspaces)) {
+    return rootPkg.workspaces.filter((w) => typeof w === "string");
   }
-  return globs;
+  if (Array.isArray(rootPkg?.workspaces?.packages)) {
+    return rootPkg.workspaces.packages.filter((w) => typeof w === "string");
+  }
+  return [];
+}
+
+function parseWorkspaceGlobs(raw: string): string[] {
+  return raw
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("-"))
+    .map((l) => l.replace(/^-\s*/, "").replace(/^['"]|['"]$/g, "").trim())
+    .filter(Boolean);
 }
 
 function resolveInternalImport(from: string, specifier: string, files: Record<string, IndexedFile>): string | null {
@@ -174,12 +211,13 @@ function detectEntryPoints(
   root: string,
   allFilePaths: Set<string>,
   packageFiles: Record<string, PackageJson>,
+  observer?: FsObserver,
 ): Array<{ path: string; kind: string }> {
   const out: Array<{ path: string; kind: string }> = [];
   const add = (path: string, kind: string) => {
     const normalized = posix.normalize(path.replace(/^\.\//, ""));
     if (normalized.startsWith("..") || normalized === ".") return;
-    if (!allFilePaths.has(normalized) && !safeExists(root, normalized)) return;
+    if (!allFilePaths.has(normalized) && !safeExists(root, normalized, observer)) return;
     if (!out.some((e) => e.path === normalized)) out.push({ path: normalized, kind });
   };
 
@@ -296,6 +334,17 @@ function metadataFromScan(file: ScannedFile): Pick<IndexedFile, "mtimeNs" | "cti
   };
 }
 
+function cacheMetadataFromScan(file: ScannedFile) {
+  if (!file.mtimeNs || !file.ctimeNs || !file.ino || !file.dev) return null;
+  return {
+    size: file.size,
+    mtimeNs: file.mtimeNs,
+    ctimeNs: file.ctimeNs,
+    ino: file.ino,
+    dev: file.dev,
+  };
+}
+
 function metadataMatches(entry: IndexedFile, file: ScannedFile): boolean {
   return (
     entry.mtimeNs !== undefined &&
@@ -307,7 +356,7 @@ function metadataMatches(entry: IndexedFile, file: ScannedFile): boolean {
   );
 }
 
-function indexConfigHash(config: ReturnType<typeof loadConfig>): string {
+function indexConfigHash(config: DocgraphConfig): string {
   return sha256(
     JSON.stringify({
       exclude: config.exclude,
@@ -328,12 +377,22 @@ function emptyAnalysisFor(relPath: string) {
   };
 }
 
-export function readIndex(root: string): ProjectIndex | null {
+export interface ReadIndexOptions {
+  observer?: FsObserver;
+  onRead?: (bytes: number) => void;
+}
+
+export function readIndex(
+  root: string,
+  options: ReadIndexOptions = {},
+): ProjectIndex | null {
   try {
-    const raw = safeReadFile(root, INDEX_PATH);
+    const raw = safeReadFile(root, INDEX_PATH, options.observer);
     if (raw === null) return null;
+    options.onRead?.(Buffer.byteLength(raw));
     const parsed = JSON.parse(raw) as ProjectIndex;
     if (parsed.version !== INDEX_VERSION) return null;
+    if (!parsed.metadataCache || typeof parsed.metadataCache !== "object") return null;
     return parsed;
   } catch {
     return null;
@@ -344,16 +403,107 @@ export function writeIndex(root: string, index: ProjectIndex): boolean {
   return writeGenerated(root, INDEX_PATH, JSON.stringify(index));
 }
 
+function emptyIndexingStats(): IndexingStats {
+  return {
+    discoveredFiles: 0,
+    files: 0,
+    sourceFiles: 0,
+    testFiles: 0,
+    symbols: 0,
+    parsedFiles: 0,
+    astParses: 0,
+    reusedFiles: 0,
+    filesRead: 0,
+    bytesRead: 0,
+    fingerprintReads: 0,
+    filesHashed: 0,
+    metadataCacheHits: 0,
+    metadataCacheMisses: 0,
+    packageMetadataReads: 0,
+    packageMetadataCacheHits: 0,
+    packageMetadataCacheMisses: 0,
+    workspaceConfigReads: 0,
+    workspaceConfigCacheHits: 0,
+    workspaceConfigCacheMisses: 0,
+    configReads: 0,
+    configCacheHits: 0,
+    configCacheMisses: 0,
+    indexCacheReads: 0,
+    indexCacheBytesRead: 0,
+    ancillaryContentReads: 0,
+    ancillaryBytesRead: 0,
+    filesystemStatOperations: 0,
+    directoryEntriesRead: 0,
+    skippedAnalysisFiles: 0,
+    durationMs: 0,
+  };
+}
+
 export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectIndex {
   const started = Date.now();
-  const config = loadConfig(root);
+  const stats = emptyIndexingStats();
+  const observer: FsObserver = {
+    statOperation() {
+      stats.filesystemStatOperations++;
+    },
+    directoryEntriesRead(count) {
+      stats.directoryEntriesRead += count;
+    },
+  };
+  const readIndexOptions: ReadIndexOptions = {
+    observer,
+    onRead(bytes) {
+      stats.indexCacheReads++;
+      stats.indexCacheBytesRead += bytes;
+    },
+  };
+  const previousCandidate = opts.force
+    ? null
+    : opts.previous !== undefined
+      ? opts.previous
+      : readIndex(root, readIndexOptions);
+  const previousCacheCandidate =
+    previousCandidate &&
+    previousCandidate.version === INDEX_VERSION &&
+    previousCandidate.metadataCache?.version === METADATA_CACHE_VERSION
+      ? previousCandidate.metadataCache
+      : null;
+  const configLoad = loadConfigForIndex(
+    root,
+    previousCacheCandidate?.configFile ?? null,
+    observer,
+  );
+  const config = configLoad.config;
   const configHash = indexConfigHash(config);
-  let previous = opts.force ? null : (opts.previous ?? readIndex(root));
-  if (previous && (previous.version !== INDEX_VERSION || previous.configHash !== configHash)) {
-    previous = null;
-  }
-  const scanned = scanRepoFiles(root, { exclude: config.exclude });
+  if (configLoad.read) stats.configReads++;
+  if (configLoad.cacheHit) stats.configCacheHits++;
+  if (configLoad.cacheMiss) stats.configCacheMisses++;
+  stats.ancillaryBytesRead += configLoad.bytesRead;
+
+  const previous =
+    !opts.force &&
+    previousCandidate &&
+    previousCandidate.version === INDEX_VERSION &&
+    previousCandidate.configHash === configHash
+      ? previousCandidate
+      : null;
+  const metadataCache =
+    previous?.metadataCache?.version === METADATA_CACHE_VERSION
+      ? previous.metadataCache
+      : null;
+  const scanResult = scanRepoFilesDetailed(root, {
+    exclude: config.exclude,
+    observer,
+    ignoreCache: metadataCache?.ignoreFile ?? null,
+  });
+  const scanned = scanResult.files;
+  if (scanResult.ignoreFileStats.read) stats.configReads++;
+  if (scanResult.ignoreFileStats.cacheHit) stats.configCacheHits++;
+  if (scanResult.ignoreFileStats.cacheMiss) stats.configCacheMisses++;
+  stats.ancillaryBytesRead += scanResult.ignoreFileStats.bytesRead;
+
   const allPaths = new Set(scanned.map((f) => f.path));
+  const scannedByPath = new Map(scanned.map((f) => [f.path, f]));
   const gitState = getGitChangeSet(
     root,
     previous ? (previous.gitRevision ?? null) : undefined,
@@ -365,20 +515,8 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
   const gitRevisionPaths = new Set(gitTrusted ? gitState.revisionPaths : []);
 
   const oldFiles = previous?.files ?? {};
-  const reusedByHash = new Map<string, IndexedFile>();
-  for (const [p, entry] of Object.entries(oldFiles)) {
-    if (!reusedByHash.has(entry.hash)) reusedByHash.set(entry.hash, { ...entry, path: p });
-  }
-  const usedHashes = new Set<string>();
-
   const files: Record<string, IndexedFile> = {};
-  let parsedFiles = 0;
-  let reusedFiles = 0;
-  let filesRead = 0;
-  let filesHashed = 0;
-  let metadataCacheHits = 0;
-  let metadataCacheMisses = 0;
-  let skippedAnalysisFiles = 0;
+  const packageJsonContent = new Map<string, string>();
   const maxAnalysisBytes = config.indexing.maxAnalysisBytes;
 
   for (const scannedFile of scanned) {
@@ -410,34 +548,43 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
         gitDirty,
         ...metadata,
       };
-      usedHashes.add(oldSame.hash);
-      reusedFiles++;
-      metadataCacheHits++;
+      stats.reusedFiles++;
+      stats.metadataCacheHits++;
       continue;
     }
-    metadataCacheMisses++;
+    stats.metadataCacheMisses++;
 
     const tooLarge = scannedFile.size > maxAnalysisBytes;
     let hash: string;
     let byteSize: number;
     let content: string | null = null;
     if (tooLarge) {
-      const hashed = safeHashFile(root, relPath);
+      const hashed = safeHashFile(root, relPath, observer);
       if (!hashed.ok) continue;
-      filesRead++;
-      filesHashed++;
+      stats.filesRead++;
+      stats.fingerprintReads++;
+      stats.filesHashed++;
+      stats.bytesRead += hashed.size;
       hash = hashed.hash;
       byteSize = hashed.size;
     } else {
-      content = safeReadFile(root, relPath);
+      content = safeReadFile(root, relPath, observer);
       if (content === null) continue;
-      filesRead++;
+      stats.filesRead++;
+      const contentBytes = Buffer.byteLength(content, "utf-8");
+      stats.bytesRead += contentBytes;
       if (content.includes("\0")) continue;
+      if (posix.basename(relPath) === "package.json") {
+        packageJsonContent.set(relPath, content);
+      }
       hash = sha256(content);
-      filesHashed++;
-      byteSize = Buffer.byteLength(content, "utf-8");
+      stats.filesHashed++;
+      byteSize = contentBytes;
     }
 
+    // Content-hash analysis reuse is safe only for the same path: analysis
+    // output may depend on path, extension, and directory structure. Renamed,
+    // moved, or newly added paths are always re-analyzed at the destination.
     if (oldSame && oldSame.hash === hash && oldSame.analyzerVersion === analyzerVersion) {
       files[relPath] = {
         ...oldSame,
@@ -447,33 +594,20 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
         gitDirty,
         ...metadata,
       };
-      usedHashes.add(hash);
-      reusedFiles++;
-      continue;
-    }
-    const reusedRename =
-      !oldSame && !usedHashes.has(hash) ? reusedByHash.get(hash) : undefined;
-    if (reusedRename && reusedRename.analyzerVersion === analyzerVersion) {
-      files[relPath] = {
-        ...reusedRename,
-        path: relPath,
-        hash,
-        size: byteSize,
-        test: isTestPath(relPath),
-        analyzerVersion,
-        gitDirty,
-        ...metadata,
-      };
-      usedHashes.add(hash);
-      reusedFiles++;
+      stats.reusedFiles++;
       continue;
     }
 
+    const hasAdapter = getLanguageAdapter(relPath) !== null;
     const analysis = tooLarge
       ? emptyAnalysisFor(relPath)
       : analyzeFile(relPath, content!);
-    if (tooLarge) skippedAnalysisFiles++;
-    else parsedFiles++;
+    if (tooLarge) {
+      stats.skippedAnalysisFiles++;
+    } else {
+      stats.parsedFiles++;
+      if (hasAdapter) stats.astParses++;
+    }
     files[relPath] = {
       path: relPath,
       language: analysis.language,
@@ -490,7 +624,6 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
       models: analysis.models,
       test: isTestPath(relPath),
     };
-    usedHashes.add(hash);
   }
 
   // Validate cached entries still match safe readable files (defensive).
@@ -498,15 +631,115 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     if (!allPaths.has(p)) delete files[p];
   }
 
-  // Packages / workspace discovery
+  // Package metadata discovery with hash-validated parsed metadata cache.
   const packageFiles: Record<string, PackageJson> = {};
-  for (const p of allPaths) {
-    if (posix.basename(p) === "package.json") {
-      const pkg = readPackageJsonAt(root, p);
-      if (pkg) packageFiles[p] = pkg;
+  const packageCacheOut: Record<string, CachedPackageMetadata> = {};
+  let rootPkg: PackageJson | null = null;
+  let rootPackageProcessed = false;
+  for (const p of [...allPaths].sort()) {
+    if (posix.basename(p) !== "package.json") continue;
+    if (p === "package.json") rootPackageProcessed = true;
+    const currentHash = files[p]?.hash;
+    const cachedPkg =
+      currentHash && metadataCache?.packages[p]?.hash === currentHash
+        ? metadataCache.packages[p]
+        : undefined;
+    if (cachedPkg) {
+      stats.packageMetadataCacheHits++;
+      if (cachedPkg.metadata) packageFiles[p] = cachedPkg.metadata;
+      if (p === "package.json") rootPkg = cachedPkg.metadata;
+      packageCacheOut[p] = cachedPkg;
+      continue;
+    }
+    stats.packageMetadataCacheMisses++;
+    let raw: string | null | undefined = packageJsonContent.get(p);
+    if (raw === undefined) {
+      raw = safeReadFile(root, p, observer);
+      if (raw !== null) {
+        stats.packageMetadataReads++;
+        stats.ancillaryBytesRead += Buffer.byteLength(raw);
+      }
+    }
+    const metadata = parsePackageJson(raw ?? null);
+    const hash = currentHash ?? (raw !== null ? sha256(raw) : undefined);
+    if (hash) packageCacheOut[p] = { hash, metadata };
+    if (metadata) packageFiles[p] = metadata;
+    if (p === "package.json") rootPkg = metadata;
+  }
+  if (!rootPackageProcessed) {
+    const raw = safeReadFile(root, "package.json", observer);
+    if (raw !== null) {
+      stats.packageMetadataReads++;
+      stats.ancillaryBytesRead += Buffer.byteLength(raw);
+    }
+    rootPkg = parsePackageJson(raw);
+  }
+
+  // Workspace configuration discovery with metadata-validated parsed cache.
+  let workspaceGlobsResolved = packageWorkspaceGlobs(rootPkg);
+  let workspaceConfigCache: CachedWorkspaceConfig | null = null;
+  if (workspaceGlobsResolved.length === 0) {
+    const wsPath = "pnpm-workspace.yaml";
+    const scannedWs = scannedByPath.get(wsPath);
+    const wsExists = scannedWs !== undefined || safeExists(root, wsPath, observer);
+    const cached =
+      metadataCache?.workspaceConfig?.path === wsPath
+        ? metadataCache.workspaceConfig
+        : null;
+    if (!wsExists && cached) {
+      stats.workspaceConfigCacheMisses++;
+    }
+    if (wsExists) {
+      let wsMetadata = scannedWs ? cacheMetadataFromScan(scannedWs) : null;
+      if (!wsMetadata) {
+        const stat = safeStatFile(root, wsPath, observer);
+        if (stat.ok) wsMetadata = stat.metadata;
+      }
+      const wsGitDirty = gitState.available ? gitWorkingTreePaths.has(wsPath) : undefined;
+      const wsChangedByGit =
+        gitTrusted &&
+        (gitRevisionPaths.has(wsPath) ||
+          (cached !== null && cached.gitDirty !== wsGitDirty));
+      if (
+        cached &&
+        wsMetadata &&
+        sameFileMetadata(cached.metadata, wsMetadata) &&
+        !wsChangedByGit
+      ) {
+        stats.workspaceConfigCacheHits++;
+        workspaceGlobsResolved = cached.globs;
+        workspaceConfigCache = { ...cached, gitDirty: wsGitDirty };
+      } else {
+        stats.workspaceConfigCacheMisses++;
+        const raw = safeReadFile(root, wsPath, observer);
+        if (raw !== null) {
+          stats.workspaceConfigReads++;
+          stats.ancillaryBytesRead += Buffer.byteLength(raw);
+          workspaceGlobsResolved = parseWorkspaceGlobs(raw);
+          if (wsMetadata) {
+            workspaceConfigCache = {
+              path: wsPath,
+              hash: sha256(raw),
+              metadata: wsMetadata,
+              globs: workspaceGlobsResolved,
+              gitDirty: wsGitDirty,
+            };
+          }
+        } else {
+          workspaceGlobsResolved = [];
+        }
+      }
     }
   }
-  const rootPkg = packageFiles["package.json"] ?? readPackageJsonAt(root, "package.json");
+
+  const newMetadataCache: IndexMetadataCache = {
+    version: METADATA_CACHE_VERSION,
+    packages: packageCacheOut,
+    workspaceConfig: workspaceConfigCache,
+    ignoreFile: scanResult.ignoreFileCache,
+    configFile: configLoad.cache,
+  };
+
   const packages: Array<{ path: string; name: string }> = [];
   for (const p of Object.keys(packageFiles)) {
     if (p === "package.json") continue;
@@ -549,8 +782,8 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
   const stack: ProjectStack = {
     languages,
     frameworks: [...frameworks].sort(),
-    runtime: detectRuntime(root, rootPkg ?? null, languages.map((l) => l.name)),
-    packageManager: detectPackageManager(root),
+    runtime: detectRuntime(root, rootPkg ?? null, languages.map((l) => l.name), observer),
+    packageManager: detectPackageManager(root, observer),
     dependencies: [...deps].sort(),
     devDependencies: [...devDeps].sort(),
     commands: { ...(rootPkg?.scripts ?? {}) },
@@ -599,11 +832,11 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
   routes.sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method));
   models.sort((a, b) => a.name.localeCompare(b.name) || a.file.localeCompare(b.file));
 
-  const entryPoints = detectEntryPoints(root, allPaths, allPackagesLast);
+  const entryPoints = detectEntryPoints(root, allPaths, allPackagesLast, observer);
   const importantSet = new Set<string>();
   for (const e of entryPoints) importantSet.add(e.path);
   for (const p of ["README.md", "AGENTS.md", "docs/OVERVIEW.md", "package.json"]) {
-    if (allPaths.has(p) || safeExists(root, p)) importantSet.add(p);
+    if (allPaths.has(p) || safeExists(root, p, observer)) importantSet.add(p);
   }
   for (const c of configFiles) importantSet.add(c);
   const importantFiles = [...importantSet].slice(0, 50);
@@ -614,16 +847,26 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     (f) => !f.test && !NON_LANGUAGE_NAMES.has(f.language) && !isConfigPath(f.path),
   ).length;
 
+  stats.discoveredFiles = scanned.length;
+  stats.files = Object.keys(files).length;
+  stats.sourceFiles = sourceFiles;
+  stats.testFiles = testFiles;
+  stats.symbols = symbolCount;
+  stats.ancillaryContentReads =
+    stats.packageMetadataReads + stats.workspaceConfigReads + stats.configReads;
+  stats.durationMs = Date.now() - started;
+
   const index: ProjectIndex = {
     version: INDEX_VERSION,
     generatedAt: new Date().toISOString(),
     gitRevision: gitState.revision,
     configHash,
+    metadataCache: newMetadataCache,
     project: {
       name: rootPkg?.name ?? null,
       version: rootPkg?.version ?? null,
       description: rootPkg?.description ?? null,
-      workspaces: workspaceGlobs(rootPkg ?? null, root),
+      workspaces: workspaceGlobsResolved,
       packages,
     },
     stack,
@@ -636,20 +879,7 @@ export function buildIndex(root: string, opts: BuildIndexOptions = {}): ProjectI
     envVars,
     models,
     tests,
-    stats: {
-      files: Object.keys(files).length,
-      sourceFiles,
-      testFiles,
-      symbols: symbolCount,
-      parsedFiles,
-      reusedFiles,
-      filesRead,
-      filesHashed,
-      metadataCacheHits,
-      metadataCacheMisses,
-      skippedAnalysisFiles,
-      durationMs: Date.now() - started,
-    },
+    stats,
   };
 
   if (opts.write !== false && !writeIndex(root, index)) {

@@ -15,6 +15,19 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 
+import type { CachedFileMetadata } from "./types.js";
+
+export interface FsObserver {
+  /** Called before each lstat/stat/exists/realpath metadata operation. */
+  statOperation?(): void;
+  /** Called with the number of entries yielded by a directory read. */
+  directoryEntriesRead?(count: number): void;
+}
+
+function observeStat(observer?: FsObserver): void {
+  observer?.statOperation?.();
+}
+
 export class PathSecurityError extends Error {
   constructor(message: string) {
     super(message);
@@ -79,15 +92,18 @@ export function isSecretPath(relPath: string): boolean {
   return false;
 }
 
-function realRoot(root: string): string {
-  return realpathSync(resolve(root));
+function realRoot(root: string, observer?: FsObserver): string {
+  const target = resolve(root);
+  observeStat(observer);
+  return realpathSync(target);
 }
 
 function isInside(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + sep);
 }
 
-function lexists(path: string): boolean {
+function lexists(path: string, observer?: FsObserver): boolean {
+  observeStat(observer);
   try {
     lstatSync(path);
     return true;
@@ -140,7 +156,7 @@ function canonicalWritePath(relPath: string): string {
  * Rejects absolute paths, `..` traversal, NUL bytes, and symlinks that escape
  * the repository root.
  */
-export function resolveRepoPath(root: string, relPath: string): string {
+export function resolveRepoPath(root: string, relPath: string, observer?: FsObserver): string {
   const normalized = normalizeInputPath(relPath);
 
   const lexRoot = resolve(root);
@@ -149,18 +165,19 @@ export function resolveRepoPath(root: string, relPath: string): string {
     throw new PathSecurityError("Path escapes repository root");
   }
 
-  const realR = realRoot(root);
+  const realR = realRoot(root, observer);
   // Walk up to the nearest existing entry (including dangling symlinks),
   // resolving symlinks along the way so a symlink can never escape the root.
   let probe = full;
-  while (!lexists(probe)) {
+  while (!lexists(probe, observer)) {
     const parent = dirname(probe);
     if (parent === probe) break;
     probe = parent;
   }
-  if (lexists(probe)) {
+  if (lexists(probe, observer)) {
     let realProbe: string;
     try {
+      observeStat(observer);
       realProbe = realpathSync(probe);
     } catch {
       throw new PathSecurityError("Path escapes repository root via dangling symlink");
@@ -285,6 +302,7 @@ export function resolveAccessibleRepoPath(
   root: string,
   relPath: string,
   opts: ResolveAccessibleOptions = {},
+  observer?: FsObserver,
 ): ResolveAccessibleResult {
   let normalized: string;
   try {
@@ -304,7 +322,7 @@ export function resolveAccessibleRepoPath(
 
   let realR: string;
   try {
-    realR = realRoot(root);
+    realR = realRoot(root, observer);
   } catch {
     return accessFailure("outside-repository");
   }
@@ -312,14 +330,15 @@ export function resolveAccessibleRepoPath(
   // Walk up to the nearest existing entry (including dangling symlinks),
   // resolving symlinks along the way so a symlink can never escape the root.
   let probe = full;
-  while (!lexists(probe)) {
+  while (!lexists(probe, observer)) {
     const parent = dirname(probe);
     if (parent === probe) break;
     probe = parent;
   }
-  if (lexists(probe)) {
+  if (lexists(probe, observer)) {
     let realProbe: string;
     try {
+      observeStat(observer);
       realProbe = realpathSync(probe);
     } catch {
       return accessFailure("dangling-symlink");
@@ -327,10 +346,11 @@ export function resolveAccessibleRepoPath(
     if (!isInside(realR, realProbe)) return accessFailure("outside-repository");
   }
 
-  if (!lexists(full)) return accessFailure("missing");
+  if (!lexists(full, observer)) return accessFailure("missing");
 
   let realFull: string;
   try {
+    observeStat(observer);
     realFull = realpathSync(full);
   } catch {
     return accessFailure("dangling-symlink");
@@ -344,7 +364,9 @@ export function resolveAccessibleRepoPath(
   let isFile = false;
   let isDirectory = false;
   try {
+    observeStat(observer);
     isSymlink = lstatSync(full).isSymbolicLink();
+    observeStat(observer);
     const targetStat = statSync(full);
     isFile = targetStat.isFile();
     isDirectory = targetStat.isDirectory();
@@ -358,10 +380,12 @@ export function resolveAccessibleRepoPath(
   let cursor = lexRoot;
   for (const segment of requestedRel ? requestedRel.split("/") : []) {
     cursor = resolve(cursor, segment);
-    if (!lexists(cursor)) break;
+    if (!lexists(cursor, observer)) break;
     try {
+      observeStat(observer);
       if (lstatSync(cursor).isSymbolicLink()) {
         try {
+          observeStat(observer);
           if (statSync(cursor).isDirectory()) hasDirectorySymlink = true;
         } catch {
           return accessFailure("dangling-symlink");
@@ -398,12 +422,21 @@ export function resolveAccessibleRepoPath(
   };
 }
 
-export function safeReadFile(root: string, relPath: string): string | null {
+export function safeReadFile(
+  root: string,
+  relPath: string,
+  observer?: FsObserver,
+): string | null {
   try {
-    const resolved = resolveAccessibleRepoPath(root, relPath, {
-      requireFile: true,
-      rejectBinary: true,
-    });
+    const resolved = resolveAccessibleRepoPath(
+      root,
+      relPath,
+      {
+        requireFile: true,
+        rejectBinary: true,
+      },
+      observer,
+    );
     if (!resolved.ok) return null;
     return readFileSync(resolved.path.canonicalFullPath, "utf-8");
   } catch {
@@ -420,11 +453,20 @@ export type SafeHashResult =
  * and binary checks as safeReadFile, without loading large files into memory.
  * NUL bytes are treated as binary content even for otherwise text extensions.
  */
-export function safeHashFile(root: string, relPath: string): SafeHashResult {
-  const resolved = resolveAccessibleRepoPath(root, relPath, {
-    requireFile: true,
-    rejectBinary: true,
-  });
+export function safeHashFile(
+  root: string,
+  relPath: string,
+  observer?: FsObserver,
+): SafeHashResult {
+  const resolved = resolveAccessibleRepoPath(
+    root,
+    relPath,
+    {
+      requireFile: true,
+      rejectBinary: true,
+    },
+    observer,
+  );
   if (!resolved.ok) return { ok: false, reason: resolved.reason };
 
   let fd: number | null = null;
@@ -546,12 +588,53 @@ export function isDocPath(relPath: string): boolean {
   }
 }
 
-export function safeExists(root: string, relPath: string): boolean {
+export function safeExists(
+  root: string,
+  relPath: string,
+  observer?: FsObserver,
+): boolean {
   try {
-    const full = resolveRepoPath(root, relPath);
+    const full = resolveRepoPath(root, relPath, observer);
+    observeStat(observer);
     return existsSync(full);
   } catch {
     return false;
+  }
+}
+
+export type SafeStatResult =
+  | { ok: true; metadata: CachedFileMetadata }
+  | { ok: false; reason: RepoPathFailureReason };
+
+/** Resolve a readable regular file and return validated cache metadata. */
+export function safeStatFile(
+  root: string,
+  relPath: string,
+  observer?: FsObserver,
+): SafeStatResult {
+  const resolved = resolveAccessibleRepoPath(
+    root,
+    relPath,
+    { requireFile: true },
+    observer,
+  );
+  if (!resolved.ok) return { ok: false, reason: resolved.reason };
+  try {
+    observeStat(observer);
+    const stat = lstatSync(resolved.path.canonicalFullPath, { bigint: true });
+    if (!stat.isFile()) return { ok: false, reason: "not-a-file" };
+    return {
+      ok: true,
+      metadata: {
+        size: Number(stat.size),
+        mtimeNs: stat.mtimeNs.toString(),
+        ctimeNs: stat.ctimeNs.toString(),
+        ino: stat.ino.toString(),
+        dev: stat.dev.toString(),
+      },
+    };
+  } catch {
+    return { ok: false, reason: "missing" };
   }
 }
 

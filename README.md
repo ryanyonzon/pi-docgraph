@@ -25,7 +25,7 @@ Core principle: **code is always the source of truth**. Documentation explains a
 - **Verify** documentation against implementation: `docgraph_sync` compares source fingerprints, validates files/symbols/links, identifies affected docs, and reports structural issues separately from semantic review.
 - **Optimize** context: progressive `docgraph_read` modes (`summary`, `headings`, `section`, `relevant`, `full`), minimal automatic context injection, incremental indexing, and bounded responses.
 
-Indexing is deterministic and incremental: unchanged files reuse validated metadata cache, Git repositories detect tracked working-tree/staged/committed changes since the stored revision, changed files verify content hashes, and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. No embeddings, vector databases, semantic search services, or external inference APIs are used.
+Indexing is deterministic and incremental: unchanged same-path files reuse validated metadata cache, Git repositories detect tracked working-tree/staged/committed changes since the stored revision, changed files verify content hashes, renamed/moved or extension-changed paths are re-analyzed (analysis can depend on path, extension, and directory structure), and large files stream fingerprints without AST analysis beyond `indexing.maxAnalysisBytes`. Parsed package/workspace/config metadata is cached by content fingerprint and validated with file metadata. Indexing statistics distinguish primary source/config content reads and hashes/AST parses from ancillary metadata reads and filesystem metadata operations. No embeddings, vector databases, semantic search services, or external inference APIs are used.
 
 ## Installation
 
@@ -186,6 +186,8 @@ Budgets are estimated tokens using `ceil(chars / 4)` and are explicitly labelled
 
 `npm run benchmark` prints a JSON report of estimated retrieval overhead for this repository: tool description overhead, context injection size, full-docs baseline, progressive summary size, context query sizes, and runtime metrics from `.docgraph/metrics.json`. It measures retrieval overhead only; it is not an end-to-end coding-task benchmark or a task-success claim.
 
+`npm run benchmark:index` runs an indexing benchmark over clearly labelled synthetic fixtures (default 52 and 200 files; pass `-- --files 52,200,1000,10000` for larger opt-in sizes). Each scenario (initial, unchanged, single/multiple-file modification, repeated dirty working tree, deletion, rename, large file) runs warm-up plus repeated iterations and reports min/median/p95/max elapsed time alongside per-iteration operation counts from the index statistics. These are synthetic-fixture measurements, not general claims about arbitrary repositories.
+
 Runtime metrics (where practical) record: tool response size/token estimates, context injection size, latency, cache hits/misses, repeated reads, and recovery reads. Events are bounded and never store source or secret values.
 
 ## Security and filesystem safety
@@ -205,7 +207,8 @@ npm run build      # emit JS to dist/ (includes CLI bin)
 npm run check      # type-check only
 npm test           # node:test via tsx
 npm run test:types # type-check tests
-npm run benchmark  # estimated retrieval overhead report
+npm run benchmark        # estimated retrieval overhead report
+npm run benchmark:index  # synthetic indexing benchmark (repeated measurements)
 ```
 
 Testing is mandatory and validation should match risk: focused tests during development, broader regression tests for substantial or shared changes, and `npm run check`, `npm run test:types`, and `npm run build` as applicable. TDD is encouraged for bug fixes, core logic, and security-sensitive work, but is not required for documentation or low-risk changes. See [AGENTS.md](AGENTS.md) for the full testing and validation guidelines.

@@ -1,7 +1,15 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { isBinaryPath, isSecretPath, safeReadFile } from "./security.js";
+import {
+  isBinaryPath,
+  isSecretPath,
+  safeReadFile,
+  safeStatFile,
+  type FsObserver,
+} from "./security.js";
+import type { CachedIgnoreFile } from "./types.js";
+import { sameFileMetadata, sha256 } from "./utils.js";
 
 export { isBinaryPath } from "./security.js";
 
@@ -129,13 +137,21 @@ export function isIgnored(
   return ignored;
 }
 
-export function loadIgnoreRules(root: string, extraExclude: string[] = []): IgnoreRule[] {
+export function loadIgnoreRules(
+  root: string,
+  extraExclude: string[] = [],
+  options: { observer?: FsObserver; gitignoreLines?: string[] | null } = {},
+): IgnoreRule[] {
   const rules: IgnoreRule[] = [];
-  try {
-    const raw = safeReadFile(root, ".gitignore");
-    if (raw !== null) rules.push(...parseIgnoreLines(raw.split("\n")));
-  } catch {
-    /* ignore unreadable .gitignore */
+  if (options.gitignoreLines) {
+    rules.push(...parseIgnoreLines(options.gitignoreLines));
+  } else {
+    try {
+      const raw = safeReadFile(root, ".gitignore", options.observer);
+      if (raw !== null) rules.push(...parseIgnoreLines(raw.split("\n")));
+    } catch {
+      /* ignore unreadable .gitignore */
+    }
   }
   rules.push(...parseIgnoreLines(extraExclude));
   return rules;
@@ -162,12 +178,73 @@ export interface ScanOptions {
   exclude?: string[];
   /** Include markdown docs (default true). */
   includeDocs?: boolean;
+  /** Shared filesystem operation observer for indexing statistics. */
+  observer?: FsObserver;
+  /** Previously validated .gitignore cache entry. */
+  ignoreCache?: CachedIgnoreFile | null;
+}
+
+export interface IgnoreFileStats {
+  read: boolean;
+  cacheHit: boolean;
+  cacheMiss: boolean;
+  bytesRead: number;
+}
+
+export interface ScanResult {
+  files: ScannedFile[];
+  ignoreFileCache: CachedIgnoreFile | null;
+  ignoreFileStats: IgnoreFileStats;
 }
 
 /** Walk the repository deterministically, respecting ignores and safety rules. */
 export function scanRepoFiles(root: string, opts: ScanOptions = {}): ScannedFile[] {
+  return scanRepoFilesDetailed(root, opts).files;
+}
+
+/** Walk the repository while validating and reporting .gitignore cache usage. */
+export function scanRepoFilesDetailed(root: string, opts: ScanOptions = {}): ScanResult {
   const absRoot = resolve(root);
-  const rules = loadIgnoreRules(root, opts.exclude ?? []);
+  const ignoreFileStats: IgnoreFileStats = {
+    read: false,
+    cacheHit: false,
+    cacheMiss: false,
+    bytesRead: 0,
+  };
+  let gitignoreLines: string[] | null = null;
+  let ignoreFileCache: CachedIgnoreFile | null = null;
+  const ignorePath = ".gitignore";
+  const cachedIgnore =
+    opts.ignoreCache && opts.ignoreCache.path === ignorePath ? opts.ignoreCache : null;
+  const ignoreStat = safeStatFile(root, ignorePath, opts.observer);
+  if (ignoreStat.ok) {
+    if (cachedIgnore && sameFileMetadata(cachedIgnore.metadata, ignoreStat.metadata)) {
+      gitignoreLines = cachedIgnore.lines;
+      ignoreFileCache = cachedIgnore;
+      ignoreFileStats.cacheHit = true;
+    } else {
+      ignoreFileStats.cacheMiss = true;
+      const raw = safeReadFile(root, ignorePath, opts.observer);
+      if (raw !== null) {
+        gitignoreLines = raw.split("\n");
+        ignoreFileStats.read = true;
+        ignoreFileStats.bytesRead = Buffer.byteLength(raw);
+        ignoreFileCache = {
+          path: ignorePath,
+          hash: sha256(raw),
+          metadata: ignoreStat.metadata,
+          lines: gitignoreLines,
+        };
+      }
+    }
+  } else if (cachedIgnore) {
+    ignoreFileStats.cacheMiss = true;
+  }
+
+  const rules = [
+    ...parseIgnoreLines(gitignoreLines ?? []),
+    ...parseIgnoreLines(opts.exclude ?? []),
+  ];
   const out: ScannedFile[] = [];
 
   const walk = (dirAbs: string, dirRel: string) => {
@@ -177,6 +254,7 @@ export function scanRepoFiles(root: string, opts: ScanOptions = {}): ScannedFile
     } catch {
       return;
     }
+    opts.observer?.directoryEntriesRead?.(entries.length);
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const rel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
@@ -188,6 +266,7 @@ export function scanRepoFiles(root: string, opts: ScanOptions = {}): ScannedFile
         if (isIgnored(rel, true, rules)) continue;
         const full = join(dirAbs, entry.name);
         try {
+          opts.observer?.statOperation?.();
           if (!lstatSync(full).isDirectory()) continue;
         } catch {
           continue;
@@ -200,6 +279,7 @@ export function scanRepoFiles(root: string, opts: ScanOptions = {}): ScannedFile
         if (opts.includeDocs === false && /\.(md|mdx)$/i.test(entry.name)) continue;
         let stat;
         try {
+          opts.observer?.statOperation?.();
           stat = lstatSync(join(dirAbs, entry.name), { bigint: true });
         } catch {
           continue;
@@ -218,6 +298,6 @@ export function scanRepoFiles(root: string, opts: ScanOptions = {}): ScannedFile
   };
 
   walk(absRoot, "");
-  return out;
+  return { files: out, ignoreFileCache, ignoreFileStats };
 }
 
