@@ -1,7 +1,7 @@
 {
   "name": "@ryanyonzon/pi-docgraph",
-  "version": "0.1.2",
-  "description": "AI-native codebase intelligence and documentation extension for Pi coding agent \u2014 deterministic discovery, context retrieval, source-aware sync, and token-efficient progressive docs",
+  "version": "0.1.3",
+  "description": "AI-native codebase intelligence and documentation extension for Pi coding agent — deterministic discovery, context retrieval, source-aware sync, and token-efficient progressive docs",
   "keywords": [
     "pi-package",
     "pi-extension",
